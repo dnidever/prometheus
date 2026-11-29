@@ -23,8 +23,9 @@ def _psf_types():
     }
 
 
-def assemble(fitter, parameters, stars, *, model=False, jacobian=False, amplitude_design=False):
-    """Assemble analytic group models, Jacobians, or a sparse amplitude design."""
+def assemble(fitter, parameters, stars, *, model=False, jacobian=False,
+             amplitude_design=False, centroid_residual=None):
+    """Evaluate analytic group models, derivatives, and centroid updates."""
     if group_model_jacobian is None:
         return None
     psf = fitter.psf
@@ -35,5 +36,6 @@ def assemble(fitter, parameters, stars, *, model=False, jacobian=False, amplitud
     return group_model_jacobian(
         fitter.x, fitter.y, fitter.invindexlist, stars, parameters,
         psf_type, psf.params, psf.radius, 4 if psf.binned is True else 1,
-        model, jacobian, amplitude_design,
+        model, jacobian, amplitude_design, centroid_residual,
+        None if centroid_residual is None else fitter.freepars,
     )

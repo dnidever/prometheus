@@ -659,8 +659,14 @@ class GroupFitter(object):
     def centroid(self):
         """Estimate position updates at fixed amplitudes."""
         stars = np.flatnonzero(self.freestars)
-        positions = self.starpars[stars, 1:].copy()
         residual = self.resflatten - self.skyflatten - self.pars[-1]
+        native = groupfit_cpp.assemble(
+            self, self.pars, stars, centroid_residual=residual
+        )
+        if native is not None:
+            return native[:, 0], native[:, 1]
+
+        positions = self.starpars[stars, 1:].copy()
         derivatives = []
         for star in stars:
             pixels = self.invindexlist[star]

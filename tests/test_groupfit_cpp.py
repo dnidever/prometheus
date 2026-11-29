@@ -150,3 +150,49 @@ def test_covariance_matches_dense_weighting():
 
     np.testing.assert_allclose(fitter.cov(), np.linalg.inv(hessian) * scale,
                                rtol=1e-10, atol=1e-12)
+
+
+@pytest.mark.parametrize("binned", [False, True])
+def test_native_centroids_with_frozen_coordinates(monkeypatch, binned):
+    psf = models.PSFMoffat([1.2, 1.4, 0.1, 2.5], npix=15, binned=binned)
+    y, x = np.mgrid[:24, :24]
+    stars = [(95., 1.2, 7.3), (60., 4.3, 8.1), (30., 7.1, 8.8),
+             (40., 15.1, 17.1)]
+    data = 25. + 0.05 * np.sin(x + y)
+    for star in stars:
+        data += psf(x, y, star)
+    mask = (x == 4) & (y == 8)
+    image = CCDData(data, error=np.ones_like(data), mask=mask)
+    cat = Table(rows=[(amp, xc + 0.05, yc - 0.05) for amp, xc, yc in stars],
+                names=("amp", "x", "y"))
+    fitter = groupfit.GroupFitter(psf, image, cat, fitradius=4)
+    fitter.freeze(fitter.pars.copy(), np.array(
+        [False, True, False, False, False, True,
+         False, True, True, True, True, True, False]
+    ))
+    active = np.flatnonzero(fitter.freestars)
+    residual = fitter.resflatten - fitter.skyflatten - fitter.pars[-1]
+    assert groupfit_cpp.assemble(
+        fitter, fitter.pars, active, centroid_residual=residual
+    ) is not None
+    actual_x, actual_y = fitter.centroid()
+    assert actual_x[0] == cat["x"][0]
+    assert actual_y[1] == cat["y"][1]
+    assert actual_x[2] == cat["x"][2]
+    assert actual_y[2] == cat["y"][2]
+    monkeypatch.setattr(groupfit_cpp, "group_model_jacobian", None)
+    np.testing.assert_allclose(
+        (actual_x, actual_y), fitter.centroid(), rtol=1e-12, atol=1e-12
+    )
+
+
+def test_native_centroid_declines_singular_update():
+    psf = models.PSFGaussian(npix=13)
+    data = np.full((18, 18), 25.)
+    image = CCDData(data, error=np.ones_like(data))
+    cat = Table({"amp": [0.], "x": [8.3], "y": [8.1]})
+    fitter = groupfit.GroupFitter(psf, image, cat, fitradius=4)
+    residual = fitter.resflatten - fitter.skyflatten
+    assert groupfit_cpp.assemble(
+        fitter, fitter.pars, np.array([0]), centroid_residual=residual
+    ) is None

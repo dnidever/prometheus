@@ -872,9 +872,69 @@ py::tuple model2d(
 }
 
 using DoubleArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using BoolArray = py::array_t<bool, py::array::c_style | py::array::forcecast>;
 using IndexArray = py::array_t<py::ssize_t, py::array::c_style | py::array::forcecast>;
 
-py::tuple group_model_jacobian(
+struct CentroidSample {
+    py::ssize_t pixel;
+    double dx;
+    double dy;
+};
+
+py::object centroid_positions(
+    const DoubleArray& parameters,
+    const IndexArray& stars,
+    const BoolArray& free_parameters,
+    const std::vector<std::vector<CentroidSample>>& samples,
+    const std::vector<double>& residual) {
+    DoubleArray positions({stars.size(), py::ssize_t{2}});
+    auto out = positions.mutable_unchecked<2>();
+    for (py::ssize_t i = 0; i < stars.size(); ++i) {
+        const auto column = 3 * *stars.data(i);
+        out(i, 0) = *parameters.data(column + 1);
+        out(i, 1) = *parameters.data(column + 2);
+        const bool fit_x = *free_parameters.data(column + 1);
+        const bool fit_y = *free_parameters.data(column + 2);
+        if (!fit_x && !fit_y) {
+            continue;
+        }
+
+        double xx = 0.0, xy = 0.0, yy = 0.0, rx = 0.0, ry = 0.0;
+        for (const auto& sample : samples[i]) {
+            const double value = residual[sample.pixel];
+            xx += sample.dx * sample.dx;
+            xy += sample.dx * sample.dy;
+            yy += sample.dy * sample.dy;
+            rx += sample.dx * value;
+            ry += sample.dy * value;
+        }
+
+        double dx = 0.0, dy = 0.0;
+        if (fit_x && fit_y) {
+            // Cholesky elimination for the two-position normal equations.
+            const double factor = xy / xx;
+            const double pivot = yy - factor * xy;
+            if (!(pivot > 64 * std::numeric_limits<double>::epsilon() * yy)) {
+                return py::none();
+            }
+            dy = (ry - factor * rx) / pivot;
+            dx = (rx - xy * dy) / xx;
+        } else if (fit_x) {
+            dx = rx / xx;
+        } else {
+            dy = ry / yy;
+        }
+        // Preserve the existing solver's behavior on singular or invalid inputs.
+        if (!std::isfinite(dx) || !std::isfinite(dy)) {
+            return py::none();
+        }
+        out(i, 0) += dx;
+        out(i, 1) += dy;
+    }
+    return positions;
+}
+
+py::object group_model_jacobian(
     const DoubleArray& x,
     const DoubleArray& y,
     const py::sequence& star_pixels,
@@ -886,7 +946,9 @@ py::tuple group_model_jacobian(
     int osamp,
     bool return_model,
     bool return_jacobian,
-    bool amplitude_design) {
+    bool amplitude_design,
+    const py::object& centroid_residual,
+    const py::object& centroid_free) {
     const auto nstars = static_cast<py::ssize_t>(star_pixels.size());
     const auto npars = 3 * nstars + 1;
     const auto npix = x.size();
@@ -896,6 +958,22 @@ py::tuple group_model_jacobian(
         psf_type < 1 || psf_type > 5 || (osamp != 1 && osamp != 4)) {
         throw py::value_error("Invalid native group model arguments");
     }
+    const bool centroid = !centroid_residual.is_none();
+    std::vector<double> residual;
+    std::vector<std::vector<CentroidSample>> samples;
+    BoolArray free_parameters;
+    if (centroid) {
+        const auto input = py::cast<DoubleArray>(centroid_residual);
+        free_parameters = centroid_free.cast<decltype(free_parameters)>();
+        if (input.ndim() != 1 || input.size() != npix ||
+            free_parameters.ndim() != 1 || free_parameters.size() != npars ||
+            return_model || return_jacobian || amplitude_design) {
+            throw py::value_error("Invalid centroid fitting arguments");
+        }
+        residual.assign(input.data(), input.data() + input.size());
+        samples.resize(stars.size());
+    }
+
     const auto xv = x.unchecked<1>();
     const auto yv = y.unchecked<1>();
     const auto pars = parameters.unchecked<1>();
@@ -914,7 +992,7 @@ py::tuple group_model_jacobian(
     std::vector<double> design_values;
     std::vector<py::ssize_t> design_rows;
     IndexArray design_offsets(amplitude_design ? stars.size() + 1 : 0);
-    const int nderiv = return_jacobian ? 3 : 0;
+    const int nderiv = (return_jacobian || centroid) ? 3 : 0;
     const double norm = 1.0 / (osamp * osamp);
     for (py::ssize_t index = 0; index < stars.size(); ++index) {
         const auto star = active(index);
@@ -929,6 +1007,9 @@ py::tuple group_model_jacobian(
         }
         const auto pixels = py::cast<IndexArray>(star_pixels[star]);
         const auto pv = pixels.unchecked<1>();
+        if (centroid) {
+            samples[index].reserve(pixels.size());
+        }
         const auto accumulate_star = [&](const auto& profile, auto evaluate) {
             for (py::ssize_t i = 0; i < pixels.size(); ++i) {
                 const auto pixel = pv(i);
@@ -948,7 +1029,7 @@ py::tuple group_model_jacobian(
                 const double dx = px - pars(column + 1);
                 const double dy = py - pars(column + 2);
                 // PSFBase masks the model at its footprint, but leaves derivatives intact.
-                if ((return_model || amplitude_design) &&
+                if ((return_model || amplitude_design || centroid) &&
                     !(std::sqrt(dx * dx + dy * dy) > radius)) {
                     const double value = values[0] * norm;
                     if (amplitude_design) {
@@ -956,12 +1037,18 @@ py::tuple group_model_jacobian(
                             design_values.push_back(value);
                             design_rows.push_back(pixel);
                         }
+                    } else if (centroid) {
+                        residual[pixel] -= value;
                     } else {
                         mv(pixel) += value;
                     }
                 }
-                for (int derivative = 0; derivative < nderiv; ++derivative) {
-                    jv(pixel, column + derivative) = values[derivative + 1] * norm;
+                if (centroid) {
+                    samples[index].push_back({pixel, values[2] * norm, values[3] * norm});
+                } else {
+                    for (int derivative = 0; derivative < nderiv; ++derivative) {
+                        jv(pixel, column + derivative) = values[derivative + 1] * norm;
+                    }
                 }
                 uv(pixel) = true;
             }
@@ -988,6 +1075,9 @@ py::tuple group_model_jacobian(
                                 evaluate_sersic_sample);
                 break;
         }
+    }
+    if (centroid) {
+        return centroid_positions(parameters, stars, free_parameters, samples, residual);
     }
     if (amplitude_design) {
         *design_offsets.mutable_data(stars.size()) = design_values.size();
@@ -1165,7 +1255,9 @@ PYBIND11_MODULE(_models_cpp, module) {
                py::arg("stars"), py::arg("parameters"), py::arg("psf_type"),
                py::arg("shape"), py::arg("radius"), py::arg("osamp"),
                py::arg("return_model"), py::arg("return_jacobian"),
-               py::arg("amplitude_design") = false);
+               py::arg("amplitude_design") = false,
+               py::arg("centroid_residual") = py::none(),
+               py::arg("centroid_free") = py::none());
     module.def("line_search_costs", &line_search_costs);
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
