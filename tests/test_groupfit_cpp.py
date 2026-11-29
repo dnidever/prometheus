@@ -1,0 +1,82 @@
+import numpy as np
+import pytest
+from astropy.table import Table
+
+from prometheus import groupfit, groupfit_cpp, models, models_cpp
+from prometheus.ccddata import CCDData
+
+
+pytestmark = pytest.mark.skipif(
+    not models_cpp.available(), reason="C++ model extension is not built"
+)
+
+
+@pytest.mark.parametrize("psf_class", list(groupfit_cpp._psf_types()))
+@pytest.mark.parametrize("binned", [False, True])
+def test_group_model_and_jacobian_match_python_assembly(monkeypatch, psf_class, binned):
+    psf = psf_class(npix=13, binned=binned)
+    cat = Table({"amp": [100., 60., 40.], "x": [1.2, 4.3, 14.2],
+                 "y": [4.1, 5.2, 15.7]})
+    mask = np.zeros((25, 25), dtype=bool)
+    mask[5, 4] = True
+    image = CCDData(np.full(mask.shape, 20.), error=np.ones(mask.shape), mask=mask)
+    fitter = groupfit.GroupFitter(psf, image, cat, fitradius=4)
+    fitter.pars[-1] = 1.7
+    fitter.freezepars[1] = True
+    fitter.freezepars[6:9] = True
+    fitter.freezestars[2] = True
+
+    def evaluate(allparams, trim):
+        pars = fitter.pars if allparams else fitter.pars[fitter.freepars]
+        args = (None, *pars)
+        options = dict(allparams=allparams, trim=trim)
+        model = fitter.model(*args, **options)
+        used = fitter.usepix.copy()
+        combined_model, jacobian = fitter.jac(*args, retmodel=True, **options)
+        np.testing.assert_array_equal(fitter.usepix, used)
+        np.testing.assert_allclose(fitter.jac(*args, **options), jacobian)
+        return model, combined_model, jacobian, used
+
+    cases = [(True, False), (False, True)]
+    assert groupfit_cpp.assemble(
+        fitter, fitter.pars, np.arange(fitter.nstars), model=True, jacobian=True
+    ) is not None
+    actual = [evaluate(*case) for case in cases]
+    monkeypatch.setattr(groupfit_cpp, "assemble", lambda *args, **kwargs: None)
+    for values, case in zip(actual, cases):
+        for result, reference in zip(values, evaluate(*case)):
+            np.testing.assert_allclose(result, reference, rtol=1e-12, atol=1e-12)
+
+
+def test_lookup_and_empirical_psfs_use_python():
+    psf = models.PSFGaussian()
+    psf.lookup = object()
+    fitter = type("Fitter", (), {"psf": psf})()
+    assert groupfit_cpp.assemble(fitter, None, None, model=True, jacobian=True) is None
+    fitter.psf = models.PSFEmpirical(np.ones((7, 7)), npix=7)
+    assert groupfit_cpp.assemble(fitter, None, None, model=True, jacobian=True) is None
+
+
+def test_missing_group_extension_uses_python(monkeypatch):
+    monkeypatch.setattr(groupfit_cpp, "group_model_jacobian", None)
+    assert groupfit_cpp.assemble(None, None, None, model=True, jacobian=True) is None
+
+
+def test_end_to_end_blended_fit(monkeypatch):
+    psf = models.PSFGaussian([1.2, 1.4, 0.1], npix=17)
+    y, x = np.mgrid[:32, :32]
+    data = 30. + psf(x, y, [100., 15.1, 14.8]) + psf(x, y, [70., 18.3, 14.2])
+    cat = Table({"id": [1, 2], "amp": [95., 65.], "x": [15., 18.5],
+                 "y": [15., 14.]})
+
+    def fit():
+        image = CCDData(data.copy(), error=np.ones_like(data))
+        return groupfit.fit(psf, image, cat.copy(), fitradius=5, nofreeze=True)
+
+    actual, actual_model, actual_sky = fit()
+    monkeypatch.setattr(groupfit_cpp, "assemble", lambda *args, **kwargs: None)
+    expected, expected_model, expected_sky = fit()
+    for column in ("amp", "x", "y", "sky", "chisq"):
+        np.testing.assert_allclose(actual[column], expected[column], atol=1e-9)
+    np.testing.assert_allclose(actual_model.data, expected_model.data, atol=1e-9)
+    np.testing.assert_allclose(actual_sky, expected_sky, atol=1e-9)

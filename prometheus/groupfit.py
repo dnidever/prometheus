@@ -30,6 +30,7 @@ from photutils.aperture import CircularAnnulus
 from astropy.stats import sigma_clipped_stats
 from . import leastsquares as lsq,utils
 from .ccddata import CCDData,BoundingBox
+from . import groupfit_cpp
 
 # Fit a PSF model to multiple stars in an image
 
@@ -491,28 +492,24 @@ class GroupFitter(object):
         else:
             allpars = args
         
-        x0,x1 = self.bbox.xrange
-        y0,y1 = self.bbox.yrange
-        nx = x1-x0-1
-        ny = y1-y0-1
-        #im = np.zeros((nx,ny),float)    # image covered by star
-        allim = np.zeros(self.ntotpix,float)
-        usepix = np.zeros(self.ntotpix,bool)
-
-        # Loop over the stars and generate the model image        
-        # ONLY LOOP OVER UNFROZEN STARS
         if allparams is False:
             dostars = np.arange(self.nstars)[self.freestars]
         else:
             dostars = np.arange(self.nstars)
-        for i in dostars:
-            pars = allpars[i*3:(i+1)*3]
-            xind = self.xlist[i]
-            yind = self.ylist[i]
-            invindex = self.invindexlist[i]
-            im1 = psf(xind,yind,pars)
-            allim[invindex] += im1
-            usepix[invindex] = True
+        native = groupfit_cpp.assemble(self, allpars, dostars, model=True, jacobian=False)
+        if native is not None:
+            allim, _, usepix = native
+        else:
+            allim = np.zeros(self.ntotpix, float)
+            usepix = np.zeros(self.ntotpix, bool)
+            for i in dostars:
+                pars = allpars[i*3:(i+1)*3]
+                xind = self.xlist[i]
+                yind = self.ylist[i]
+                invindex = self.invindexlist[i]
+                im1 = psf(xind,yind,pars)
+                allim[invindex] += im1
+                usepix[invindex] = True
 
         allim += allpars[-1]  # add sky offset
             
@@ -550,40 +547,36 @@ class GroupFitter(object):
         else:
             allpars = args
         
-        x0,x1 = self.bbox.xrange
-        y0,y1 = self.bbox.yrange
-        nx = x1-x0-1
-        ny = y1-y0-1
-        #jac = np.zeros((nx,ny,len(args)),float)    # image covered by star
-        jac = np.zeros((self.ntotpix,len(self.pars)),float)    # image covered by star
-        usepix = np.zeros(self.ntotpix,bool)
-        if retmodel:
-            im = np.zeros(self.ntotpix,float)
-
-        # Loop over the stars and generate the model image        
-        # ONLY LOOP OVER UNFROZEN STARS
         if allparams is False:
             dostars = np.arange(self.nstars)[self.freestars]
         else:
             dostars = np.arange(self.nstars)
-        for i in dostars:
-            pars = allpars[i*3:(i+1)*3]
-            #bbox = self.bboxdata[i]
-            xind = self.xlist[i]
-            yind = self.ylist[i]
-            invindex = self.invindexlist[i]
-            xdata = (xind,yind)
+        native = groupfit_cpp.assemble(self, allpars, dostars, model=retmodel, jacobian=True)
+        if native is not None:
+            im, jac, usepix = native
+        else:
+            jac = np.zeros((self.ntotpix, len(self.pars)), float)
             if retmodel:
-                m,jac1 = psf.jac(xdata,*pars,retmodel=True)
-            else:
-                jac1 = psf.jac(xdata,*pars)
-            jac[invindex,i*3] = jac1[:,0]
-            jac[invindex,i*3+1] = jac1[:,1]
-            jac[invindex,i*3+2] = jac1[:,2]
-            #jac[invindex,i*4+3] = jac1[:,3]
-            if retmodel:
-                im[invindex] += m
-            usepix[invindex] = True
+                im = np.zeros(self.ntotpix, float)
+            usepix = np.zeros(self.ntotpix, bool)
+            for i in dostars:
+                pars = allpars[i*3:(i+1)*3]
+                #bbox = self.bboxdata[i]
+                xind = self.xlist[i]
+                yind = self.ylist[i]
+                invindex = self.invindexlist[i]
+                xdata = (xind,yind)
+                if retmodel:
+                    m,jac1 = psf.jac(xdata,*pars,retmodel=True)
+                else:
+                    jac1 = psf.jac(xdata,*pars)
+                jac[invindex,i*3] = jac1[:,0]
+                jac[invindex,i*3+1] = jac1[:,1]
+                jac[invindex,i*3+2] = jac1[:,2]
+                #jac[invindex,i*4+3] = jac1[:,3]
+                if retmodel:
+                    im[invindex] += m
+                usepix[invindex] = True
 
         # Sky gradient
         jac[:,-1] = 1

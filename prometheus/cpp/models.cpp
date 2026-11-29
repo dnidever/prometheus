@@ -1,0 +1,1197 @@
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+namespace py = pybind11;
+
+namespace {
+
+constexpr double kPi = 3.141592653589793238462643383279502884;
+
+struct GaussianParameters {
+    double amplitude;
+    double x0;
+    double y0;
+    double xsigma;
+    double ysigma;
+    double theta;
+};
+
+struct Ellipse {
+    double cxx;
+    double cyy;
+    double cxy;
+};
+
+Ellipse ellipse_coefficients(double xsigma, double ysigma, double theta) {
+    const double cost = std::cos(theta);
+    const double sint = std::sin(theta);
+    const double xsig2 = xsigma * xsigma;
+    const double ysig2 = ysigma * ysigma;
+    return {
+        cost * cost / xsig2 + sint * sint / ysig2,
+        sint * sint / xsig2 + cost * cost / ysig2,
+        2.0 * cost * sint * (1.0 / xsig2 - 1.0 / ysig2),
+    };
+}
+
+GaussianParameters parse_gaussian_parameters(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    if (pars.ndim() != 1 || pars.shape(0) < 6) {
+        throw py::value_error(
+            "Gaussian parameters must be a one-dimensional array with at least "
+            "six values: amplitude, x0, y0, xsigma, ysigma, theta");
+    }
+    const auto p = pars.unchecked<1>();
+    if (!(p(3) > 0.0) || !(p(4) > 0.0)) {
+        throw py::value_error("Gaussian xsigma and ysigma must be positive");
+    }
+    return {p(0), p(1), p(2), p(3), p(4), p(5)};
+}
+
+void evaluate_gaussian_sample(
+    double x,
+    double y,
+    const GaussianParameters& p,
+    int nderiv,
+    double* output) {
+    const double cost = std::cos(p.theta);
+    const double sint = std::sin(p.theta);
+    const double cost2 = cost * cost;
+    const double sint2 = sint * sint;
+    const double sin2t = std::sin(2.0 * p.theta);
+    const double cos2t = std::cos(2.0 * p.theta);
+    const double xsig2 = p.xsigma * p.xsigma;
+    const double ysig2 = p.ysigma * p.ysigma;
+    const double xsig3 = xsig2 * p.xsigma;
+    const double ysig3 = ysig2 * p.ysigma;
+
+    const double a = 0.5 * (cost2 / xsig2 + sint2 / ysig2);
+    const double b = 0.5 * (sin2t / xsig2 - sin2t / ysig2);
+    const double c = 0.5 * (sint2 / xsig2 + cost2 / ysig2);
+    const double u = x - p.x0;
+    const double v = y - p.y0;
+    const double u2 = u * u;
+    const double v2 = v * v;
+    const double model =
+        p.amplitude * std::exp(-(a * u2 + b * u * v + c * v2));
+
+    output[0] += model;
+    if (nderiv >= 1) {
+        output[1] += model / p.amplitude;
+    }
+    if (nderiv >= 2) {
+        output[2] += model * (2.0 * a * u + b * v);
+    }
+    if (nderiv >= 3) {
+        output[3] += model * (b * u + 2.0 * c * v);
+    }
+    if (nderiv >= 4) {
+        const double da = -cost2 / xsig3;
+        const double db = -sin2t / xsig3;
+        const double dc = -sint2 / xsig3;
+        output[4] += -model * (da * u2 + db * u * v + dc * v2);
+    }
+    if (nderiv >= 5) {
+        const double da = -sint2 / ysig3;
+        const double db = sin2t / ysig3;
+        const double dc = -cost2 / ysig3;
+        output[5] += -model * (da * u2 + db * u * v + dc * v2);
+    }
+    if (nderiv >= 6) {
+        const double da =
+            sint * cost * (1.0 / ysig2 - 1.0 / xsig2);
+        const double db = cos2t / xsig2 - cos2t / ysig2;
+        const double dc = -da;
+        output[6] += -model * (da * u2 + db * u * v + dc * v2);
+    }
+}
+
+py::tuple gaussian2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    int nderiv,
+    int osamp) {
+    if (x.size() != y.size()) {
+        throw py::value_error("x and y must contain the same number of values");
+    }
+    if (nderiv < 0 || nderiv > 6) {
+        throw py::value_error("nderiv must be between 0 and 6");
+    }
+    if (osamp < 1) {
+        throw py::value_error("osamp must be at least 1");
+    }
+
+    const auto p = parse_gaussian_parameters(pars);
+    const auto x_values = x.unchecked<1>();
+    const auto y_values = y.unchecked<1>();
+    const py::ssize_t npix = x.size();
+
+    py::array_t<double> model(npix);
+    py::array_t<double> jacobian({npix, static_cast<py::ssize_t>(nderiv)});
+    auto model_out = model.mutable_unchecked<1>();
+    auto jac_out = jacobian.mutable_unchecked<2>();
+
+    const double inverse_sample_count = 1.0 / static_cast<double>(osamp * osamp);
+    for (py::ssize_t pixel = 0; pixel < npix; ++pixel) {
+        std::array<double, 7> values{};
+        for (int iy = 0; iy < osamp; ++iy) {
+            const double dy =
+                (static_cast<double>(iy) + 0.5) / osamp - 0.5;
+            for (int ix = 0; ix < osamp; ++ix) {
+                const double dx =
+                    (static_cast<double>(ix) + 0.5) / osamp - 0.5;
+                evaluate_gaussian_sample(
+                    x_values(pixel) + dx,
+                    y_values(pixel) + dy,
+                    p,
+                    nderiv,
+                    values.data());
+            }
+        }
+        model_out(pixel) = values[0] * inverse_sample_count;
+        for (int derivative = 0; derivative < nderiv; ++derivative) {
+            jac_out(pixel, derivative) =
+                values[derivative + 1] * inverse_sample_count;
+        }
+    }
+    return py::make_tuple(std::move(model), std::move(jacobian));
+}
+
+double gaussian2d_flux(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_gaussian_parameters(pars);
+    return 2.0 * kPi * p.amplitude * p.xsigma * p.ysigma;
+}
+
+double gaussian2d_fwhm(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_gaussian_parameters(pars);
+    const double major = std::max(p.xsigma, p.ysigma);
+    const double minor = std::min(p.xsigma, p.ysigma);
+    return ((2.0 * major + minor) / 3.0) * 2.35482;
+}
+
+struct MoffatParameters {
+    double amplitude;
+    double x0;
+    double y0;
+    double xsigma;
+    double ysigma;
+    double theta;
+    double beta;
+    Ellipse ellipse;
+};
+
+MoffatParameters parse_moffat_parameters(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    if (pars.ndim() != 1 || pars.shape(0) < 7) {
+        throw py::value_error(
+            "Moffat parameters must contain amplitude, x0, y0, xsigma, "
+            "ysigma, theta, beta");
+    }
+    const auto p = pars.unchecked<1>();
+    if (!(p(3) > 0.0) || !(p(4) > 0.0) || !(p(6) > 1.0)) {
+        throw py::value_error(
+            "Moffat sigmas must be positive and beta must be greater than 1");
+    }
+    return {
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6),
+        ellipse_coefficients(p(3), p(4), p(5)),
+    };
+}
+
+void evaluate_moffat_sample(
+    double x,
+    double y,
+    const MoffatParameters& p,
+    int nderiv,
+    double* output) {
+    const double u = x - p.x0;
+    const double v = y - p.y0;
+    const double u2 = u * u;
+    const double v2 = v * v;
+    const double radius2 =
+        p.ellipse.cxx * u2 + p.ellipse.cyy * v2 +
+        p.ellipse.cxy * u * v;
+    const double denominator = 1.0 + radius2;
+    const double model = p.amplitude / std::pow(denominator, p.beta);
+    output[0] += model;
+    if (nderiv >= 1) {
+        output[1] += model / p.amplitude;
+    }
+    if (nderiv >= 2) {
+        output[2] += p.beta * model / denominator *
+                     (2.0 * p.ellipse.cxx * u + p.ellipse.cxy * v);
+    }
+    if (nderiv >= 3) {
+        output[3] += p.beta * model / denominator *
+                     (p.ellipse.cxy * u + 2.0 * p.ellipse.cyy * v);
+    }
+
+    const double cost = std::cos(p.theta);
+    const double sint = std::sin(p.theta);
+    const double cost2 = cost * cost;
+    const double sint2 = sint * sint;
+    const double sin2t = std::sin(2.0 * p.theta);
+    const double common = -2.0 * p.beta * model / denominator;
+    if (nderiv >= 4) {
+        const double xsig3 = p.xsigma * p.xsigma * p.xsigma;
+        output[4] += common *
+                     (-cost2 / xsig3 * u2 -
+                      sin2t / xsig3 * u * v -
+                      sint2 / xsig3 * v2);
+    }
+    if (nderiv >= 5) {
+        const double ysig3 = p.ysigma * p.ysigma * p.ysigma;
+        output[5] += common *
+                     (-sint2 / ysig3 * u2 +
+                      sin2t / ysig3 * u * v -
+                      cost2 / ysig3 * v2);
+    }
+    if (nderiv >= 6 && p.xsigma != p.ysigma) {
+        const double xsig2 = p.xsigma * p.xsigma;
+        const double ysig2 = p.ysigma * p.ysigma;
+        const double da =
+            sint * cost * (1.0 / ysig2 - 1.0 / xsig2);
+        const double db =
+            std::cos(2.0 * p.theta) / xsig2 -
+            std::cos(2.0 * p.theta) / ysig2;
+        output[6] += common * (da * u2 + db * u * v - da * v2);
+    }
+    if (nderiv >= 7) {
+        output[7] += -model * std::log(denominator);
+    }
+}
+
+template <std::size_t N, typename Parameters, typename Evaluator>
+py::tuple evaluate_pixels(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const Parameters& parameters,
+    int nderiv,
+    int osamp,
+    int max_derivatives,
+    Evaluator evaluator) {
+    if (x.ndim() != 1 || y.ndim() != 1 || x.size() != y.size()) {
+        throw py::value_error(
+            "x and y must be one-dimensional arrays with equal lengths");
+    }
+    if (nderiv < 0 || nderiv > max_derivatives) {
+        throw py::value_error("invalid number of derivatives requested");
+    }
+    if (osamp < 1) {
+        throw py::value_error("osamp must be at least 1");
+    }
+    const auto xv = x.unchecked<1>();
+    const auto yv = y.unchecked<1>();
+    const py::ssize_t npix = x.size();
+    py::array_t<double> model(npix);
+    py::array_t<double> jacobian(
+        {npix, static_cast<py::ssize_t>(nderiv)});
+    auto model_out = model.mutable_unchecked<1>();
+    auto jac_out = jacobian.mutable_unchecked<2>();
+    const double norm = 1.0 / static_cast<double>(osamp * osamp);
+    for (py::ssize_t pixel = 0; pixel < npix; ++pixel) {
+        std::array<double, N> values{};
+        for (int iy = 0; iy < osamp; ++iy) {
+            const double dy = (static_cast<double>(iy) + 0.5) / osamp - 0.5;
+            for (int ix = 0; ix < osamp; ++ix) {
+                const double dx =
+                    (static_cast<double>(ix) + 0.5) / osamp - 0.5;
+                evaluator(
+                    xv(pixel) + dx,
+                    yv(pixel) + dy,
+                    parameters,
+                    nderiv,
+                    values.data());
+            }
+        }
+        model_out(pixel) = values[0] * norm;
+        for (int derivative = 0; derivative < nderiv; ++derivative) {
+            jac_out(pixel, derivative) = values[derivative + 1] * norm;
+        }
+    }
+    return py::make_tuple(std::move(model), std::move(jacobian));
+}
+
+py::tuple moffat2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    int nderiv,
+    int osamp) {
+    return evaluate_pixels<8>(
+        x, y, parse_moffat_parameters(pars), nderiv, osamp, 7,
+        evaluate_moffat_sample);
+}
+
+double moffat2d_flux(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_moffat_parameters(pars);
+    return p.amplitude * p.xsigma * p.ysigma * kPi / (p.beta - 1.0);
+}
+
+double moffat2d_fwhm(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_moffat_parameters(pars);
+    const double major = std::max(p.xsigma, p.ysigma);
+    const double minor = std::min(p.xsigma, p.ysigma);
+    const double mean_sigma = (2.0 * major + minor) / 3.0;
+    return 2.0 * std::abs(mean_sigma) *
+           std::sqrt(std::pow(2.0, 1.0 / p.beta) - 1.0);
+}
+
+struct PennyParameters {
+    double amplitude;
+    double x0;
+    double y0;
+    double xsigma;
+    double ysigma;
+    double theta;
+    double relative_amplitude;
+    double wing_sigma;
+    Ellipse ellipse;
+};
+
+PennyParameters parse_penny_parameters(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    if (pars.ndim() != 1 || pars.shape(0) < 8) {
+        throw py::value_error(
+            "Penny parameters must contain amplitude, x0, y0, xsigma, "
+            "ysigma, theta, relative_amplitude, wing_sigma");
+    }
+    const auto p = pars.unchecked<1>();
+    if (!(p(3) > 0.0) || !(p(4) > 0.0) || !(p(7) > 0.0) ||
+        p(6) < 0.0 || p(6) > 1.0) {
+        throw py::value_error(
+            "Penny sigmas must be positive and relative_amplitude must be "
+            "between 0 and 1");
+    }
+    return {
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6), p(7),
+        ellipse_coefficients(p(3), p(4), p(5)),
+    };
+}
+
+void evaluate_penny_sample(
+    double x,
+    double y,
+    const PennyParameters& p,
+    int nderiv,
+    double* output) {
+    constexpr double beta = 1.2;
+    const double u = x - p.x0;
+    const double v = y - p.y0;
+    const double u2 = u * u;
+    const double v2 = v * v;
+    const double gaussian_exponent =
+        -0.5 * (p.ellipse.cxx * u2 + p.ellipse.cxy * u * v +
+                p.ellipse.cyy * v2);
+    const double core =
+        p.amplitude * (1.0 - p.relative_amplitude) *
+        std::exp(gaussian_exponent);
+    const double sigma2 = p.wing_sigma * p.wing_sigma;
+    const double radius2 = (u2 + v2) / sigma2;
+    const double wing =
+        p.amplitude * p.relative_amplitude /
+        std::pow(1.0 + radius2, beta);
+    const double model = core + wing;
+    output[0] += model;
+    if (nderiv >= 1) {
+        output[1] += model / p.amplitude;
+    }
+    if (nderiv >= 2) {
+        output[2] +=
+            0.5 * core *
+                (2.0 * p.ellipse.cxx * u + p.ellipse.cxy * v) +
+            2.0 * beta * wing * u / (sigma2 * (1.0 + radius2));
+    }
+    if (nderiv >= 3) {
+        output[3] +=
+            0.5 * core *
+                (2.0 * p.ellipse.cyy * v + p.ellipse.cxy * u) +
+            2.0 * beta * wing * v / (sigma2 * (1.0 + radius2));
+    }
+
+    const double cost = std::cos(p.theta);
+    const double sint = std::sin(p.theta);
+    const double cost2 = cost * cost;
+    const double sint2 = sint * sint;
+    const double sin2t = std::sin(2.0 * p.theta);
+    if (nderiv >= 4) {
+        const double xsig3 = p.xsigma * p.xsigma * p.xsigma;
+        output[4] +=
+            -core * (-cost2 / xsig3 * u2 -
+                     sin2t / xsig3 * u * v -
+                     sint2 / xsig3 * v2);
+    }
+    if (nderiv >= 5) {
+        const double ysig3 = p.ysigma * p.ysigma * p.ysigma;
+        output[5] +=
+            -core * (-sint2 / ysig3 * u2 +
+                     sin2t / ysig3 * u * v -
+                     cost2 / ysig3 * v2);
+    }
+    if (nderiv >= 6 && p.xsigma != p.ysigma) {
+        const double xsig2 = p.xsigma * p.xsigma;
+        const double ysig2 = p.ysigma * p.ysigma;
+        const double da =
+            sint * cost * (1.0 / ysig2 - 1.0 / xsig2);
+        const double db =
+            std::cos(2.0 * p.theta) / xsig2 -
+            std::cos(2.0 * p.theta) / ysig2;
+        output[6] += -core * (da * u2 + db * u * v - da * v2);
+    }
+    if (nderiv >= 7) {
+        output[7] +=
+            -core / (1.0 - p.relative_amplitude) +
+            wing / p.relative_amplitude;
+    }
+    if (nderiv >= 8) {
+        output[8] +=
+            2.0 * beta * wing * (u2 + v2) /
+            (std::pow(p.wing_sigma, 3) * (1.0 + radius2));
+    }
+}
+
+py::tuple penny2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    int nderiv,
+    int osamp) {
+    return evaluate_pixels<9>(
+        x, y, parse_penny_parameters(pars), nderiv, osamp, 8,
+        evaluate_penny_sample);
+}
+
+double penny2d_flux(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    constexpr double beta = 1.2;
+    const auto p = parse_penny_parameters(pars);
+    const double core =
+        2.0 * kPi * p.amplitude * (1.0 - p.relative_amplitude) *
+        p.xsigma * p.ysigma;
+    const double wing =
+        p.amplitude * p.relative_amplitude * p.wing_sigma * p.wing_sigma *
+        kPi / (beta - 1.0);
+    return core + wing;
+}
+
+double penny2d_fwhm(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    constexpr double beta = 1.2;
+    const auto p = parse_penny_parameters(pars);
+    const double major = std::max(p.xsigma, p.ysigma);
+    const double minor = std::min(p.xsigma, p.ysigma);
+    const double mean_sigma = (2.0 * major + minor) / 3.0;
+    if (p.relative_amplitude == 0.0) {
+        return mean_sigma * 2.35482;
+    }
+    const auto profile = [&p, mean_sigma](double radius) {
+        const double core =
+            (1.0 - p.relative_amplitude) *
+            std::exp(-0.5 * radius * radius /
+                     (mean_sigma * mean_sigma));
+        const double wing =
+            p.relative_amplitude /
+            std::pow(
+                1.0 + radius * radius /
+                          (p.wing_sigma * p.wing_sigma),
+                beta);
+        return core + wing;
+    };
+    double lower = 0.0;
+    double upper = std::max(mean_sigma * 2.35482, p.wing_sigma * 4.0);
+    while (profile(upper) > 0.5) {
+        upper *= 2.0;
+    }
+    for (int iteration = 0; iteration < 80; ++iteration) {
+        const double midpoint = 0.5 * (lower + upper);
+        if (profile(midpoint) > 0.5) {
+            lower = midpoint;
+        } else {
+            upper = midpoint;
+        }
+    }
+    return lower + upper;
+}
+
+struct GaussPowerParameters {
+    double amplitude;
+    double x0;
+    double y0;
+    double xsigma;
+    double ysigma;
+    double theta;
+    double beta4;
+    double beta6;
+    Ellipse ellipse;
+};
+
+GaussPowerParameters parse_gausspow_parameters(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    if (pars.ndim() != 1 || pars.shape(0) < 8) {
+        throw py::value_error(
+            "Gauss-power parameters must contain amplitude, x0, y0, xsigma, "
+            "ysigma, theta, beta4, beta6");
+    }
+    const auto p = pars.unchecked<1>();
+    if (!(p(3) > 0.0) || !(p(4) > 0.0) || p(6) < 0.0 || p(7) < 0.0) {
+        throw py::value_error(
+            "Gauss-power sigmas must be positive and beta terms non-negative");
+    }
+    return {
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6), p(7),
+        ellipse_coefficients(p(3), p(4), p(5)),
+    };
+}
+
+void evaluate_gausspow_sample(
+    double x,
+    double y,
+    const GaussPowerParameters& p,
+    int nderiv,
+    double* output) {
+    const double u = x - p.x0;
+    const double v = y - p.y0;
+    const double u2 = u * u;
+    const double v2 = v * v;
+    const double z2 =
+        0.5 * (p.ellipse.cxx * u2 + p.ellipse.cxy * u * v +
+               p.ellipse.cyy * v2);
+    const double z22 = z2 * z2;
+    const double z23 = z22 * z2;
+    const double denominator =
+        1.0 + z2 + 0.5 * p.beta4 * z22 +
+        (1.0 / 6.0) * p.beta6 * z23;
+    const double model = p.amplitude / denominator;
+    const double derivative_denominator =
+        1.0 + p.beta4 * z2 + 0.5 * p.beta6 * z22;
+    const double common = model / denominator * derivative_denominator;
+    output[0] += model;
+    if (nderiv >= 1) {
+        output[1] += model / p.amplitude;
+    }
+    if (nderiv >= 2) {
+        output[2] +=
+            common * 0.5 *
+            (2.0 * p.ellipse.cxx * u + p.ellipse.cxy * v);
+    }
+    if (nderiv >= 3) {
+        output[3] +=
+            common * 0.5 *
+            (2.0 * p.ellipse.cyy * v + p.ellipse.cxy * u);
+    }
+    const double cost = std::cos(p.theta);
+    const double sint = std::sin(p.theta);
+    const double cost2 = cost * cost;
+    const double sint2 = sint * sint;
+    const double sin2t = std::sin(2.0 * p.theta);
+    if (nderiv >= 4) {
+        const double xsig3 = p.xsigma * p.xsigma * p.xsigma;
+        output[4] +=
+            -common * (-cost2 / xsig3 * u2 -
+                       sin2t / xsig3 * u * v -
+                       sint2 / xsig3 * v2);
+    }
+    if (nderiv >= 5) {
+        const double ysig3 = p.ysigma * p.ysigma * p.ysigma;
+        output[5] +=
+            -common * (-sint2 / ysig3 * u2 +
+                       sin2t / ysig3 * u * v -
+                       cost2 / ysig3 * v2);
+    }
+    if (nderiv >= 6 && p.xsigma != p.ysigma) {
+        const double xsig2 = p.xsigma * p.xsigma;
+        const double ysig2 = p.ysigma * p.ysigma;
+        const double da =
+            sint * cost * (1.0 / ysig2 - 1.0 / xsig2);
+        const double db =
+            std::cos(2.0 * p.theta) / xsig2 -
+            std::cos(2.0 * p.theta) / ysig2;
+        output[6] += -common * (da * u2 + db * u * v - da * v2);
+    }
+    if (nderiv >= 7) {
+        output[7] += -(model / denominator) * 0.5 * z22;
+    }
+    if (nderiv >= 8) {
+        output[8] += -(model / denominator) * (1.0 / 6.0) * z23;
+    }
+}
+
+py::tuple gausspow2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    int nderiv,
+    int osamp) {
+    return evaluate_pixels<9>(
+        x, y, parse_gausspow_parameters(pars), nderiv, osamp, 8,
+        evaluate_gausspow_sample);
+}
+
+double gausspow2d_flux(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_gausspow_parameters(pars);
+    const double integral =
+        0.20326739 /
+        (0.019689948 + 0.023564239 * std::pow(p.beta4, 0.63367201) +
+         0.044905046 * std::pow(p.beta6, 0.28862448));
+    return kPi * p.amplitude * p.xsigma * p.ysigma * integral;
+}
+
+double gausspow2d_fwhm(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_gausspow_parameters(pars);
+    const double major = std::max(p.xsigma, p.ysigma);
+    const double minor = std::min(p.xsigma, p.ysigma);
+    const double mean_sigma = (2.0 * major + minor) / 3.0;
+    const auto profile = [&p, mean_sigma](double radius) {
+        const double z2 =
+            0.5 * radius * radius / (mean_sigma * mean_sigma);
+        return 1.0 /
+               (1.0 + z2 + 0.5 * p.beta4 * z2 * z2 +
+                (1.0 / 6.0) * p.beta6 * z2 * z2 * z2);
+    };
+    double lower = 0.0;
+    double upper = mean_sigma * 2.35482;
+    while (profile(upper) > 0.5) {
+        upper *= 2.0;
+    }
+    for (int iteration = 0; iteration < 80; ++iteration) {
+        const double midpoint = 0.5 * (lower + upper);
+        if (profile(midpoint) > 0.5) {
+            lower = midpoint;
+        } else {
+            upper = midpoint;
+        }
+    }
+    return lower + upper;
+}
+
+struct SersicParameters {
+    double amplitude;
+    double x0;
+    double y0;
+    double k;
+    double alpha;
+    double axis_ratio;
+    double theta;
+    Ellipse ellipse;
+};
+
+SersicParameters parse_sersic_parameters(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    if (pars.ndim() != 1 || pars.shape(0) < 7) {
+        throw py::value_error(
+            "Sersic parameters must contain amplitude, x0, y0, k, alpha, "
+            "axis_ratio, theta");
+    }
+    const auto p = pars.unchecked<1>();
+    for (py::ssize_t index = 0; index < 7; ++index) {
+        if (!std::isfinite(p(index))) {
+            throw py::value_error("Sersic parameters must be finite");
+        }
+    }
+    if (!(p(3) > 0.0) || !(p(4) > 0.0) ||
+        !(p(5) > 0.0) || p(5) > 1.0) {
+        throw py::value_error(
+            "Sersic k and alpha must be positive and axis_ratio must be "
+            "in (0, 1]");
+    }
+    return {
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6),
+        ellipse_coefficients(1.0, p(5), p(6)),
+    };
+}
+
+void evaluate_sersic_sample(
+    double x,
+    double y,
+    const SersicParameters& p,
+    int nderiv,
+    double* output) {
+    const double u = x - p.x0;
+    const double v = y - p.y0;
+    const double u2 = u * u;
+    const double v2 = v * v;
+    const double radius_squared =
+        std::max(
+            0.0,
+            p.ellipse.cxx * u2 + p.ellipse.cxy * u * v +
+                p.ellipse.cyy * v2);
+    const double radius = std::sqrt(radius_squared);
+    const double radius_alpha =
+        radius == 0.0 ? 0.0 : std::pow(radius, p.alpha);
+    const double model = p.amplitude * std::exp(-p.k * radius_alpha);
+    output[0] += model;
+    if (nderiv >= 1) {
+        output[1] += model / p.amplitude;
+    }
+    if (radius == 0.0) {
+        return;
+    }
+
+    const double radial_factor =
+        p.k * p.alpha * std::pow(radius, p.alpha - 2.0);
+    if (nderiv >= 2) {
+        output[2] +=
+            0.5 * model * radial_factor *
+            (2.0 * p.ellipse.cxx * u + p.ellipse.cxy * v);
+    }
+    if (nderiv >= 3) {
+        output[3] +=
+            0.5 * model * radial_factor *
+            (2.0 * p.ellipse.cyy * v + p.ellipse.cxy * u);
+    }
+    if (nderiv >= 4) {
+        output[4] += -model * radius_alpha;
+    }
+    if (nderiv >= 5) {
+        output[5] += -model * p.k * std::log(radius) * radius_alpha;
+    }
+
+    const double cost = std::cos(p.theta);
+    const double sint = std::sin(p.theta);
+    const double cost2 = cost * cost;
+    const double sint2 = sint * sint;
+    const double sin2t = std::sin(2.0 * p.theta);
+    if (nderiv >= 6) {
+        const double ratio3 =
+            p.axis_ratio * p.axis_ratio * p.axis_ratio;
+        const double da = -2.0 * sint2 / ratio3;
+        const double db = 2.0 * sin2t / ratio3;
+        const double dc = -2.0 * cost2 / ratio3;
+        output[6] +=
+            -0.5 * model * radial_factor *
+            (da * u2 + db * u * v + dc * v2);
+    }
+    if (nderiv >= 7 && p.axis_ratio != 1.0) {
+        const double ratio2 = p.axis_ratio * p.axis_ratio;
+        const double da = sint * cost * (1.0 / ratio2 - 1.0);
+        const double db =
+            std::cos(2.0 * p.theta) *
+            (1.0 - 1.0 / ratio2);
+        output[7] +=
+            -model * radial_factor *
+            (da * u2 + db * u * v - da * v2);
+    }
+}
+
+py::tuple sersic2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    int nderiv,
+    int osamp) {
+    return evaluate_pixels<8>(
+        x, y, parse_sersic_parameters(pars), nderiv, osamp, 7,
+        evaluate_sersic_sample);
+}
+
+double sersic2d_flux(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_sersic_parameters(pars);
+    const double exponent = 2.0 / p.alpha;
+    return
+        2.0 * kPi * p.axis_ratio * p.amplitude *
+        std::tgamma(exponent) /
+        (p.alpha * std::pow(p.k, exponent));
+}
+
+double sersic2d_fwhm(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
+    const auto p = parse_sersic_parameters(pars);
+    const double half_radius =
+        std::pow(std::log(2.0) / p.k, 1.0 / p.alpha);
+    const double mean_radius =
+        (2.0 * half_radius + half_radius * p.axis_ratio) / 3.0;
+    return mean_radius * 2.35482;
+}
+
+py::tuple gaussian2d_sigtheta2abc(double xsigma, double ysigma, double theta) {
+    if (!(xsigma > 0.0) || !(ysigma > 0.0)) {
+        throw py::value_error("xsigma and ysigma must be positive");
+    }
+    const auto ellipse = ellipse_coefficients(xsigma, ysigma, theta);
+    return py::make_tuple(ellipse.cxx, ellipse.cxy, ellipse.cyy);
+}
+
+py::tuple gaussian2d_abc2sigtheta(double a, double b, double c) {
+    if (!(a > 0.0) || !(c > 0.0) || !(4.0 * a * c > b * b)) {
+        throw py::value_error(
+            "a, b, c must describe a positive-definite ellipse");
+    }
+    double theta = 0.0;
+    if (a != c && b != 0.0) {
+        theta = 0.5 * std::atan2(b, a - c);
+    }
+    if (theta == 0.0) {
+        return py::make_tuple(
+            1.0 / std::sqrt(a), 1.0 / std::sqrt(c), theta);
+    }
+    const double sin2t = std::sin(2.0 * theta);
+    const double xsigma =
+        std::sqrt(2.0 / (b / sin2t + a + c));
+    const double ysigma =
+        std::sqrt(1.0 / (a + c - 1.0 / (xsigma * xsigma)));
+    return py::make_tuple(xsigma, ysigma, theta);
+}
+
+py::tuple model2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    int psf_type,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    int nderiv,
+    int osamp) {
+    switch (psf_type) {
+        case 1:
+            return gaussian2d(x, y, pars, nderiv, osamp);
+        case 2:
+            return moffat2d(x, y, pars, nderiv, osamp);
+        case 3:
+            return penny2d(x, y, pars, nderiv, osamp);
+        case 4:
+            return gausspow2d(x, y, pars, nderiv, osamp);
+        case 5:
+            return sersic2d(x, y, pars, nderiv, osamp);
+        default:
+            throw py::value_error("psf_type must be between 1 and 5");
+    }
+}
+
+using DoubleArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using IndexArray = py::array_t<py::ssize_t, py::array::c_style | py::array::forcecast>;
+
+py::tuple group_model_jacobian(
+    const DoubleArray& x,
+    const DoubleArray& y,
+    const py::sequence& star_pixels,
+    const IndexArray& stars,
+    const DoubleArray& parameters,
+    int psf_type,
+    const DoubleArray& shape,
+    double radius,
+    int osamp,
+    bool return_model,
+    bool return_jacobian) {
+    const auto nstars = static_cast<py::ssize_t>(star_pixels.size());
+    const auto npars = 3 * nstars + 1;
+    const auto npix = x.size();
+    if (x.ndim() != 1 || y.ndim() != 1 || y.size() != npix ||
+        stars.ndim() != 1 || parameters.ndim() != 1 ||
+        parameters.size() != npars || shape.ndim() != 1 ||
+        psf_type < 1 || psf_type > 5 || (osamp != 1 && osamp != 4)) {
+        throw py::value_error("Invalid native group model arguments");
+    }
+    const auto xv = x.unchecked<1>();
+    const auto yv = y.unchecked<1>();
+    const auto pars = parameters.unchecked<1>();
+    const auto active = stars.unchecked<1>();
+    DoubleArray model(return_model ? npix : 0);
+    DoubleArray jacobian({return_jacobian ? npix : 0, npars});
+    py::array_t<bool> used(npix);
+    std::fill_n(model.mutable_data(), model.size(), 0.0);
+    std::fill_n(jacobian.mutable_data(), jacobian.size(), 0.0);
+    std::fill_n(used.mutable_data(), npix, false);
+    auto mv = model.mutable_unchecked<1>();
+    auto jv = jacobian.mutable_unchecked<2>();
+    auto uv = used.mutable_unchecked<1>();
+    DoubleArray star_parameters(3 + shape.size());
+    std::copy_n(shape.data(), shape.size(), star_parameters.mutable_data() + 3);
+    const int nderiv = return_jacobian ? 3 : 0;
+    const double norm = 1.0 / (osamp * osamp);
+    for (py::ssize_t index = 0; index < stars.size(); ++index) {
+        const auto star = active(index);
+        if (star < 0 || star >= nstars) {
+            throw py::value_error("Group star index is out of range");
+        }
+        const auto column = star * 3;
+        std::copy_n(parameters.data() + column, 3, star_parameters.mutable_data());
+        const auto pixels = py::cast<IndexArray>(star_pixels[star]);
+        const auto pv = pixels.unchecked<1>();
+        const auto accumulate_star = [&](const auto& profile, auto evaluate) {
+            for (py::ssize_t i = 0; i < pixels.size(); ++i) {
+                const auto pixel = pv(i);
+                if (pixel < 0 || pixel >= npix) {
+                    throw py::value_error("Group pixel index is out of range");
+                }
+                const double px = xv(pixel);
+                const double py = yv(pixel);
+                std::array<double, 4> values{};
+                for (int iy = 0; iy < osamp; ++iy) {
+                    const double dy = (iy + 0.5) / osamp - 0.5;
+                    for (int ix = 0; ix < osamp; ++ix) {
+                        const double dx = (ix + 0.5) / osamp - 0.5;
+                        evaluate(px + dx, py + dy, profile, nderiv, values.data());
+                    }
+                }
+                const double dx = px - pars(column + 1);
+                const double dy = py - pars(column + 2);
+                // PSFBase masks the model at its footprint, but leaves derivatives intact.
+                if (return_model && std::sqrt(dx * dx + dy * dy) <= radius) {
+                    mv(pixel) += values[0] * norm;
+                }
+                for (int derivative = 0; derivative < nderiv; ++derivative) {
+                    jv(pixel, column + derivative) = values[derivative + 1] * norm;
+                }
+                uv(pixel) = true;
+            }
+        };
+        switch (psf_type) {
+            case 1:
+                accumulate_star(parse_gaussian_parameters(star_parameters),
+                                evaluate_gaussian_sample);
+                break;
+            case 2:
+                accumulate_star(parse_moffat_parameters(star_parameters),
+                                evaluate_moffat_sample);
+                break;
+            case 3:
+                accumulate_star(parse_penny_parameters(star_parameters),
+                                evaluate_penny_sample);
+                break;
+            case 4:
+                accumulate_star(parse_gausspow_parameters(star_parameters),
+                                evaluate_gausspow_sample);
+                break;
+            case 5:
+                accumulate_star(parse_sersic_parameters(star_parameters),
+                                evaluate_sersic_sample);
+                break;
+        }
+    }
+    return py::make_tuple(std::move(model), std::move(jacobian), std::move(used));
+}
+
+double bilinear_sample(
+    const double* data,
+    py::ssize_t ny,
+    py::ssize_t nx,
+    py::ssize_t nterms,
+    py::ssize_t term,
+    double x,
+    double y) {
+    if (x < 0.0 || x > nx - 1.0 || y < 0.0 || y > ny - 1.0) {
+        return std::numeric_limits<double>::quiet_NaN();
+    }
+    py::ssize_t x1 = static_cast<py::ssize_t>(std::floor(x));
+    py::ssize_t y1 = static_cast<py::ssize_t>(std::floor(y));
+    if (x1 == nx - 1) {
+        --x1;
+    }
+    if (y1 == ny - 1) {
+        --y1;
+    }
+    const py::ssize_t x2 = x1 + 1;
+    const py::ssize_t y2 = y1 + 1;
+    const auto value = [data, nx, nterms, term](
+                           py::ssize_t iy, py::ssize_t ix) {
+        return data[(iy * nx + ix) * nterms + term];
+    };
+    return
+        (x2 - x) * (y2 - y) * value(y1, x1) +
+        (x2 - x) * (y - y1) * value(y2, x1) +
+        (x - x1) * (y2 - y) * value(y1, x2) +
+        (x - x1) * (y - y1) * value(y2, x2);
+}
+
+py::tuple empirical2d(
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& x,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& y,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& pars,
+    const py::array_t<double, py::array::c_style | py::array::forcecast>& data,
+    const py::array_t<long long, py::array::c_style | py::array::forcecast>&
+        image_shape,
+    int nderiv) {
+    if (x.ndim() != 1 || y.ndim() != 1 || x.size() != y.size()) {
+        throw py::value_error(
+            "x and y must be one-dimensional arrays with equal lengths");
+    }
+    if (pars.ndim() != 1 || pars.shape(0) < 3) {
+        throw py::value_error(
+            "Empirical parameters must contain amplitude, x0, y0");
+    }
+    if (data.ndim() != 2 && data.ndim() != 3) {
+        throw py::value_error("Empirical data must be two- or three-dimensional");
+    }
+    if (nderiv < 0 || nderiv > 3) {
+        throw py::value_error("nderiv must be between 0 and 3");
+    }
+    const py::ssize_t ny = data.shape(0);
+    const py::ssize_t nx = data.shape(1);
+    const py::ssize_t nterms = data.ndim() == 2 ? 1 : data.shape(2);
+    if (ny < 2 || nx < 2 || ny % 2 == 0 || nx % 2 == 0) {
+        throw py::value_error(
+            "Empirical PSF dimensions must be odd and at least three");
+    }
+    if (nterms != 1 && nterms != 4) {
+        throw py::value_error(
+            "Empirical data must contain one or four spatial terms");
+    }
+    if (nterms == 4 &&
+        (image_shape.ndim() != 1 || image_shape.shape(0) < 2 ||
+         image_shape.at(0) <= 0 || image_shape.at(1) <= 0)) {
+        throw py::value_error(
+            "A positive (ny, nx) image_shape is required for four terms");
+    }
+
+    const auto xv = x.unchecked<1>();
+    const auto yv = y.unchecked<1>();
+    const auto pv = pars.unchecked<1>();
+    const double* values = static_cast<const double*>(data.data());
+    const double amplitude = pv(0);
+    const double x0 = pv(1);
+    const double y0 = pv(2);
+    std::array<double, 4> coefficients{1.0, 0.0, 0.0, 0.0};
+    if (nterms == 4) {
+        const auto shape = image_shape.unchecked<1>();
+        const double relx =
+            (x0 - static_cast<long long>(shape(1)) / 2) /
+            static_cast<double>(shape(1)) * 2.0;
+        const double rely =
+            (y0 - static_cast<long long>(shape(0)) / 2) /
+            static_cast<double>(shape(0)) * 2.0;
+        coefficients = {1.0, relx, rely, relx * rely};
+    }
+
+    py::array_t<double> model(x.size());
+    py::array_t<double> jacobian(
+        {x.size(), static_cast<py::ssize_t>(nderiv)});
+    auto model_out = model.mutable_unchecked<1>();
+    auto jac_out = jacobian.mutable_unchecked<2>();
+    constexpr double offset = 0.01;
+    for (py::ssize_t pixel = 0; pixel < x.size(); ++pixel) {
+        const double lookup_x = xv(pixel) - x0 + nx / 2;
+        const double lookup_y = yv(pixel) - y0 + ny / 2;
+        double value = 0.0;
+        double x_shifted = 0.0;
+        double y_shifted = 0.0;
+        for (py::ssize_t term = 0; term < nterms; ++term) {
+            const double coefficient = coefficients[term];
+            value += coefficient * bilinear_sample(
+                values, ny, nx, nterms, term, lookup_x, lookup_y);
+            if (nderiv >= 2) {
+                x_shifted += coefficient * bilinear_sample(
+                    values, ny, nx, nterms, term,
+                    lookup_x - offset, lookup_y);
+            }
+            if (nderiv >= 3) {
+                y_shifted += coefficient * bilinear_sample(
+                    values, ny, nx, nterms, term,
+                    lookup_x, lookup_y - offset);
+            }
+        }
+        model_out(pixel) = amplitude * value;
+        if (nderiv >= 1) {
+            jac_out(pixel, 0) = value;
+        }
+        if (nderiv >= 2) {
+            jac_out(pixel, 1) =
+                amplitude * (x_shifted - value) / offset;
+        }
+        if (nderiv >= 3) {
+            jac_out(pixel, 2) =
+                amplitude * (y_shifted - value) / offset;
+        }
+    }
+    return py::make_tuple(std::move(model), std::move(jacobian));
+}
+
+}  // namespace
+
+PYBIND11_MODULE(_models_cpp, module) {
+    module.def("group_model_jacobian", &group_model_jacobian);
+    module.doc() = "Native analytic model kernels for Prometheus";
+    module.def(
+        "gaussian2d",
+        &gaussian2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("pars"),
+        py::arg("nderiv") = 0,
+        py::arg("osamp") = 1,
+        "Evaluate an integrated Gaussian and its analytic Jacobian.");
+    module.def("gaussian2d_flux", &gaussian2d_flux, py::arg("pars"));
+    module.def("gaussian2d_fwhm", &gaussian2d_fwhm, py::arg("pars"));
+    module.def(
+        "moffat2d",
+        &moffat2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("pars"),
+        py::arg("nderiv") = 0,
+        py::arg("osamp") = 1);
+    module.def("moffat2d_flux", &moffat2d_flux, py::arg("pars"));
+    module.def("moffat2d_fwhm", &moffat2d_fwhm, py::arg("pars"));
+    module.def(
+        "penny2d",
+        &penny2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("pars"),
+        py::arg("nderiv") = 0,
+        py::arg("osamp") = 1);
+    module.def("penny2d_flux", &penny2d_flux, py::arg("pars"));
+    module.def("penny2d_fwhm", &penny2d_fwhm, py::arg("pars"));
+    module.def(
+        "gausspow2d",
+        &gausspow2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("pars"),
+        py::arg("nderiv") = 0,
+        py::arg("osamp") = 1);
+    module.def("gausspow2d_flux", &gausspow2d_flux, py::arg("pars"));
+    module.def("gausspow2d_fwhm", &gausspow2d_fwhm, py::arg("pars"));
+    module.def(
+        "sersic2d",
+        &sersic2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("pars"),
+        py::arg("nderiv") = 0,
+        py::arg("osamp") = 1);
+    module.def("sersic2d_flux", &sersic2d_flux, py::arg("pars"));
+    module.def("sersic2d_fwhm", &sersic2d_fwhm, py::arg("pars"));
+    module.def(
+        "gaussian2d_sigtheta2abc",
+        &gaussian2d_sigtheta2abc,
+        py::arg("xsigma"),
+        py::arg("ysigma"),
+        py::arg("theta"));
+    module.def(
+        "gaussian2d_abc2sigtheta",
+        &gaussian2d_abc2sigtheta,
+        py::arg("a"),
+        py::arg("b"),
+        py::arg("c"));
+    module.def(
+        "model2d",
+        &model2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("psf_type"),
+        py::arg("pars"),
+        py::arg("nderiv") = 0,
+        py::arg("osamp") = 1);
+    module.def(
+        "empirical2d",
+        &empirical2d,
+        py::arg("x"),
+        py::arg("y"),
+        py::arg("pars"),
+        py::arg("data"),
+        py::arg("image_shape"),
+        py::arg("nderiv") = 0);
+}

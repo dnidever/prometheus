@@ -1,0 +1,38 @@
+"""Adapter for native analytic group models and Jacobians."""
+
+from functools import lru_cache
+
+from . import models
+
+try:
+    from ._models_cpp import group_model_jacobian
+except ImportError:
+    group_model_jacobian = None
+
+
+@lru_cache(maxsize=1)
+def _psf_types():
+    # Resolve the classes after models, allfit, and groupfit finish importing.
+    return {
+        models.PSFGaussian: 1,
+        models.PSFMoffat: 2,
+        models.PSFPenny: 3,
+        models.PSFGausspow: 4,
+        models.Sersic: 5,
+    }
+
+
+def assemble(fitter, parameters, stars, *, model, jacobian):
+    """Return the stellar model, Jacobian, and used-pixel mask if supported."""
+    if group_model_jacobian is None:
+        return None
+    psf = fitter.psf
+    psf_type = _psf_types().get(type(psf))
+    if psf_type is None or psf.haslookup or psf.verbose:
+        return None
+
+    return group_model_jacobian(
+        fitter.x, fitter.y, fitter.invindexlist, stars, parameters,
+        psf_type, psf.params, psf.radius, 4 if psf.binned is True else 1,
+        model, jacobian,
+    )
