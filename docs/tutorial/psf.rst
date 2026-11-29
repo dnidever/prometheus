@@ -37,5 +37,6 @@ A positive residual at a stellar position can indicate an underestimated
 flux. A positive-negative dipole can indicate a centroid offset. Compare
 residuals around isolated sources and blends when checking a real image.
 
-See :doc:`../photometry` for simultaneous group fits, sequential all-star
-fits, and forced photometry across exposures.
+Continue to :doc:`crowded` to compare simultaneous group fits and sequential
+residual fits on overlapping stars. See :doc:`../photometry` for forced
+photometry across exposures.

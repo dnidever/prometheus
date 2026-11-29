@@ -33,3 +33,4 @@ Step-by-step tutorial
    tutorial/extraction
    tutorial/measurements
    tutorial/psf
+   tutorial/crowded
