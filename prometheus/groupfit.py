@@ -684,111 +684,6 @@ class GroupFitter(object):
                 )
         return positions[:, 0], positions[:, 1]
 
-    def fit_sequential(self, bounds, maxiter, minpercdiff, reskyiter):
-        """Sweep over stars, applying each accepted model change immediately."""
-        order = np.argsort(-self.staramp, kind="stable")
-        fit_pixels = []
-        for x, y, footprint in zip(self.xlist0, self.ylist0, self.invindexlist):
-            pixels = np.searchsorted(self.ind1, np.ravel_multi_index((y, x), self.image.shape))
-            fit_pixels.append(np.intersect1d(pixels, footprint, assume_unique=True))
-        weights = 1.0 / self.errflatten**2
-        root_weights = np.sqrt(weights)
-        residual = self.imflatten - self.skyflatten - self.pars[-1]
-        for star in order:
-            pixels = self.invindexlist[star]
-            residual[pixels] -= self.psf(self.x[pixels], self.y[pixels], self.starpars[star])
-
-        self.niter = 0
-        for sweep in range(1, maxiter + 1):
-            self.niter = sweep
-            native = groupfit_cpp.sweep(self, order, fit_pixels, residual, weights, bounds)
-            if native is None:
-                largest_change = self._sweep_python(
-                    order, fit_pixels, residual, weights, root_weights, bounds,
-                )
-            else:
-                parameters, residual, largest_change = native
-                self.pars[:] = parameters
-
-            if not self.freezepars[-1]:
-                delta = np.clip(np.average(residual, weights=weights), -10.0, 10.0)
-                largest_change = max(largest_change, 100 * abs(delta) / max(abs(self.pars[-1]), 1))
-                self.pars[-1] += delta
-                residual -= delta
-
-            # Revisit every star on each sweep because neighbors change its residual.
-            if reskyiter > 0 and sweep % reskyiter == 0:
-                old_sky = self.skyflatten.copy()
-                self.sky()
-                sky_change = old_sky - self.skyflatten
-                residual += sky_change
-                sky_scale = max(np.median(np.abs(old_sky)), 1.0)
-                largest_change = max(largest_change, 100 * np.max(np.abs(sky_change)) / sky_scale)
-            if largest_change <= minpercdiff:
-                break
-
-    def _sweep_python(self, order, fit_pixels, residual, weights, root_weights, bounds):
-        """Reference sweep for unsupported PSFs or ill-conditioned local solves."""
-        largest_change = 0.0
-        for star in order:
-            columns = slice(3 * star, 3 * star + 3)
-            free = self.freepars[columns]
-            pixels = fit_pixels[star]
-            if not np.any(free) or pixels.size == 0:
-                continue
-
-            old = self.pars[columns].copy()
-            x, y = self.x[pixels], self.y[pixels]
-            if old[0] == 0:
-                # Evaluate the amplitude derivative at unit amplitude to avoid
-                # model / amplitude in PSF implementations. At zero amplitude
-                # the spatial derivatives are zero.
-                _, jac = self.psf.jac((x, y), 1.0, *old[1:], retmodel=True)
-                jac[:, 1:] = 0
-                model = self.psf(x, y, old)
-            else:
-                model, jac = self.psf.jac((x, y), *old, retmodel=True)
-            weight = weights[pixels]
-            root_weight = root_weights[pixels]
-            target = residual[pixels] + model
-            step = np.zeros(3)
-            step[free] = np.linalg.lstsq(
-                jac[:, free] * root_weight[:, None],
-                residual[pixels] * root_weight, rcond=None,
-            )[0]
-            step[~np.isfinite(step)] = 0
-            lower, upper = (bound[columns][free] for bound in bounds)
-            limits = np.array([max(abs(old[0]) * 0.25, 1), 0.2, 0.2])[free]
-
-            def trial(fraction):
-                pars = old.copy()
-                limited_step = np.clip(fraction * step[free], -limits, limits)
-                pars[free] = np.clip(old[free] + limited_step, lower, upper)
-                prediction = self.psf(x, y, pars)
-                return np.sum((target - prediction)**2 * weight), pars
-
-            start_cost = np.sum(residual[pixels]**2 * weight)
-            midpoint, endpoint = trial(0.5), trial(1.0)
-            alpha = dln.quadratic_bisector(
-                np.array([0.0, 0.5, 1.0]),
-                np.array([start_cost, midpoint[0], endpoint[0]]),
-            )
-            candidates = [(start_cost, old), midpoint, endpoint]
-            if np.isfinite(alpha) and 0 < alpha < 1:
-                candidates.append(trial(alpha))
-            _, best = min(candidates, key=lambda result: result[0])
-            if np.array_equal(best, old):
-                continue
-
-            footprint = self.invindexlist[star]
-            fx, fy = self.xlist[star], self.ylist[star]
-            residual[footprint] += self.psf(fx, fy, old) - self.psf(fx, fy, best)
-            self.pars[columns] = best
-            change = np.abs(best - old)
-            change[0] /= max(old[0], 0.0001)
-            largest_change = max(largest_change, 100 * change.max())
-        return largest_change
-
     def cov(self):
         """ Determine the covariance matrix."""
 
@@ -840,8 +735,7 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
        Catalog with initial amp/x/y values for the stars to use to fit the PSF.
     method : str, optional
        Method to use for solving the non-linear least squares problem: "cholesky",
-       "qr", "svd", "sparse", "htcen", "curve_fit", or "sequential". Default is "qr".
-       "sequential" updates the shared residual after each star.
+       "qr", "svd", "sparse", "htcen", or "curve_fit". Default is "qr".
     fitradius: float, optional
        The fitting radius in pixels.  By default the PSF FWHM is used.
     recenter : boolean, optional
@@ -860,7 +754,6 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
          Default is False, everything is relative.
     nofreeze : boolean, optional
        Do not freeze any parameters even if they have converged. Default is False.
-       The sequential solver always revisits all stars until the sweep converges.
     skyfit : boolean, optional
        Fit a constant sky offset with the stellar parameters.  Default is True.
     verbose : boolean, optional
@@ -893,8 +786,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
 
     # Check the method
     method = str(method).lower()    
-    if method not in ['cholesky','svd','qr','sparse','htcen','curve_fit','sequential']:
-        raise ValueError('Only cholesky, svd, qr, sparse, htcen, curve_fit or sequential methods currently supported')
+    if method not in ['cholesky','svd','qr','sparse','htcen','curve_fit']:
+        raise ValueError('Only cholesky, svd, qr, sparse, htcen or curve_fit methods currently supported')
 
     # Make sure image is CCDData
     if isinstance(image,CCDData) is False:
@@ -936,9 +829,7 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
         
     # Curve_fit
     #   dealt with separately
-    if method == 'sequential':
-        gf.fit_sequential(bounds, maxiter, minpercdiff, reskyiter)
-    elif method=='curve_fit':
+    if method=='curve_fit':
         # Perform the fitting
         bounds = [np.zeros(gf.nstars*3+1,float)-np.inf,
                   np.zeros(gf.nstars*3+1,float)+np.inf]
@@ -1070,6 +961,26 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
                 
             gf.niter += 1     # increment counter
         
+    outcat, model = _fit_results(
+        gf, cat, perror=perror if method == 'curve_fit' else None, verbose=verbose,
+    )
+
+    # Image offsets for absolute X/Y coordinates
+    if absolute:
+        outcat['x'] += imx0
+        outcat['y'] += imy0
+        cat['x'] += imx0
+        cat['y'] += imy0
+
+    if verbose:
+        print('dt = %.2f sec' % (time.time()-start))
+
+    return outcat, model, gf.skyim
+
+
+def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False):
+    """Build a fitted catalog and stellar model from the final parameters."""
+    image, psf, nstars = gf.image, gf.psf, gf.nstars
     # Check that all starniter are set properly
     #  if we stopped "prematurely" then not all stars were frozen
     #  and didn't have starniter set
@@ -1080,15 +991,16 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
     model = CCDData(gf.modelim,bbox=image.bbox,unit=image.unit)
         
     # Estimate uncertainties
-    if method != 'curve_fit':
+    if perror is None:
         # Calculate covariance matrix
         cov = gf.cov()
         perror = np.sqrt(np.diag(cov))
         
     pars = gf.pars
     if verbose:
-        print('Best-fitting parameters: '+str(pars))
-        print('Errors: '+str(perror))
+        log = utils.getprintfunc()
+        log('Best-fitting parameters: '+str(pars))
+        log('Errors: '+str(perror))
 
         
     # Put in catalog
@@ -1123,7 +1035,7 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
         flux = image.data[ylist,xlist].copy()
         err = image.error[ylist,xlist]
         xdata = (xlist,ylist)
-        if method == 'sequential':
+        if full_residual:
             residual = flux - gf.skyim[ylist, xlist] - pars[-1] - model.data[ylist, xlist]
         else:
             model1 = psf(xlist,ylist,pars=[outcat['amp'][i],outcat['x'][i],outcat['y'][i]])
@@ -1134,15 +1046,4 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
         rms = np.sqrt(np.mean((residual/outcat['amp'][i])**2))
         outcat['rms'][i] = rms
         
-    # Image offsets for absolute X/Y coordinates
-    if absolute:
-        outcat['x'] += imx0
-        outcat['y'] += imy0
-        cat['x'] += imx0
-        cat['y'] += imy0        
-
-    if verbose:
-        print('dt = %.2f sec' % (time.time()-start))        
-        
-    sky = gf.skyim + pars[-1] if method == 'sequential' else gf.skyim
-    return outcat,model,sky
+    return outcat, model

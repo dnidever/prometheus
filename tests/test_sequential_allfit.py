@@ -7,7 +7,11 @@ from prometheus.ccddata import CCDData
 
 
 @pytest.mark.parametrize("recenter", [False, True])
-def test_sequential_recovers_blended_stars(recenter):
+def test_sequential_recovers_blended_stars(monkeypatch, recenter):
+    def unexpected_groupfit(*args, **kwargs):
+        pytest.fail("Sequential allfit should not call groupfit.fit")
+
+    monkeypatch.setattr(groupfit, "fit", unexpected_groupfit)
     psf = models.PSFGaussian([1.2, 1.3, 0.1], npix=17)
     y, x = np.mgrid[:36, :36]
     truth = [(110., 15.2, 16.1), (72., 18.1, 16.4), (47., 17.1, 19.3)]
@@ -20,8 +24,7 @@ def test_sequential_recovers_blended_stars(recenter):
     cat["group_id"] = 1
     mask = (x == 16) & (y == 16)
     image = CCDData(data, error=np.ones_like(data), mask=mask)
-    fit = allfit.fit if recenter else groupfit.fit
-    results, model, sky = fit(
+    results, model, sky = allfit.fit(
         psf, image, cat, method="sequential", fitradius=5,
         recenter=recenter, maxiter=35, minpercdiff=0.001, reskyiter=0,
     )
@@ -51,7 +54,7 @@ def test_native_sequential_sweep_matches_python(binned):
         data += psf(x, y, star)
     cat = Table({"amp": [75., 55.], "x": [2.2, 5.05], "y": [10.05, 10.5]})
     image = CCDData(data, error=0.8 + 0.02 * x, mask=(x == 4) & (y == 10))
-    fitter = groupfit.GroupFitter(psf, image, cat, fitradius=4)
+    fitter = allfit._SequentialFitter(psf, image, cat, fitradius=4)
     fitter.freezepars[1] = True
     original = fitter.pars.copy()
     bounds = fitter.mkbounds(original, image.shape, xoff=2)
@@ -85,8 +88,15 @@ def test_sequential_recovers_zero_initial_amplitude():
     data = 25. + psf(x, y, [50., 11.2, 11.4])
     image = CCDData(data, error=np.ones_like(data))
     cat = Table({"amp": [0.], "x": [11.2], "y": [11.4]})
-    result, _, _ = groupfit.fit(
+    cat["group_id"] = 1
+    result, _, _ = allfit.fit(
         psf, image, cat, method="sequential", fitradius=4,
         maxiter=40, minpercdiff=0.001, reskyiter=0,
     )
     np.testing.assert_allclose(result["amp"], [50.], atol=0.01)
+
+
+def test_groupfit_rejects_sequential_method():
+    cat = Table({"x": [8.], "y": [8.]})
+    with pytest.raises(ValueError, match="currently supported"):
+        groupfit.fit(None, None, cat, method="sequential")
