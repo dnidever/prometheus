@@ -46,9 +46,9 @@ image.
     )
     print(objects["id", "x", "y", "flux"][:5])
 
-The default sky estimator measures the background on a coarse mesh and
-interpolates it across the image. The native detector uses the sky, error
-image, and mask to identify sources. ``nsigma`` sets the significance threshold,
+The default sky estimator measures the background in 64-by-64-pixel boxes
+and interpolates it across the image. The native detector uses the sky,
+error image, and mask to identify sources. ``nsigma`` sets the significance threshold,
 and ``native_deblend`` allows touching detections with significant peaks to
 split. The segmentation image uses the catalog's source IDs to label pixels.
 

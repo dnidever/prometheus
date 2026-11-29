@@ -1,7 +1,6 @@
-prometheus
+:orphan:
+
+Python API
 ==========
 
-.. toctree::
-   :maxdepth: 4
-
-   prometheus
+See the :doc:`prometheus`.

@@ -38,5 +38,5 @@ flux. A positive-negative dipole can indicate a centroid offset. Compare
 residuals around isolated sources and blends when checking a real image.
 
 Continue to :doc:`crowded` to compare simultaneous group fits and sequential
-residual fits on overlapping stars. See :doc:`../photometry` for forced
+residual fits on overlapping stars. See :doc:`../forced-photometry` for forced
 photometry across exposures.

@@ -20,7 +20,10 @@ The aperture radii in this example are 3 and 5 pixels. The suffix ``aper2``
 refers to the second radius. With ``robust=True``, the result includes a second
 flux estimate that uses annular sectors to reduce the influence of bright
 contaminants outside the core. Inspect the corresponding flag column along
-with the flux. A robust estimate can be NaN when too few usable sectors remain.
+with the flux. The robust method sums the aperture core directly and divides
+each outer ring into sectors. It rejects unusually bright sectors and
+multiplies the median retained sector mean by the ring area. A robust
+estimate can be NaN when too few usable sectors remain.
 
 .. figure:: ../_static/tutorial/measurements.png
    :width: 100%

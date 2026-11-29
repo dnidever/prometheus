@@ -110,3 +110,6 @@ Starting both stars at their detection peak pixels (using ``xpeak`` and
 fit to 793.5 and 621.2 counts. In both simultaneous runs, the reported
 iteration count reached the 40-iteration limit. Initial positions and
 iteration counts are worth checking when a blended fit leaves structure.
+
+For measurements of the same sources across exposures, see
+:doc:`../forced-photometry`.

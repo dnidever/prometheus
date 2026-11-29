@@ -1,5 +1,5 @@
-prometheus package
-==================
+Python API reference
+====================
 
 Submodules
 ----------
