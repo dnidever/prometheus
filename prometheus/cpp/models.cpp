@@ -1299,6 +1299,140 @@ py::object sequential_sweep(
     return py::make_tuple(std::move(next_parameters), std::move(next_residual), largest_change);
 }
 
+struct PixelBox {
+    py::ssize_t x0, x1, y0, y1;
+};
+
+PixelBox forced_box(double x, double y, double radius, py::ssize_t nx, py::ssize_t ny) {
+    return {
+        static_cast<py::ssize_t>(std::max(std::floor(x - radius), 0.0)),
+        static_cast<py::ssize_t>(std::min(std::ceil(x + radius + 1), static_cast<double>(nx))),
+        static_cast<py::ssize_t>(std::max(std::floor(y - radius), 0.0)),
+        static_cast<py::ssize_t>(std::min(std::ceil(y + radius + 1), static_cast<double>(ny))),
+    };
+}
+
+template <typename Real>
+py::object forced_amplitudes(
+    const py::array_t<Real, py::array::c_style | py::array::forcecast>& image,
+    const DoubleArray& weights, const DoubleArray& x, const DoubleArray& y,
+    const DoubleArray& amplitude, const IndexArray& stars, double fit_radius,
+    int psf_type, const DoubleArray& shape, double radius, int osamp) {
+    if (image.ndim() != 2 || weights.ndim() != 2 ||
+        weights.shape(0) != image.shape(0) || weights.shape(1) != image.shape(1) ||
+        x.ndim() != 1 || y.ndim() != 1 || amplitude.ndim() != 1 || stars.ndim() != 1 ||
+        x.size() != y.size() || x.size() != amplitude.size() || shape.ndim() != 1 ||
+        psf_type < 1 || psf_type > 5 || (osamp != 1 && osamp != 4) ||
+        !std::isfinite(radius) || radius < 0 || !std::isfinite(fit_radius) || fit_radius < 0) {
+        throw py::value_error("Invalid forced amplitude fitting arguments");
+    }
+    const auto ny = image.shape(0), nx = image.shape(1);
+    // Keep the original image intact if any source needs the Python fallback.
+    py::array_t<Real> residual({ny, nx}, image.data());
+    DoubleArray result({stars.size(), py::ssize_t{4}});
+    auto out = result.mutable_unchecked<2>();
+    auto* data = residual.mutable_data();
+    const auto* weight = weights.data();
+    const double norm = 1.0 / (osamp * osamp);
+    DoubleArray parameters(3 + shape.size());
+    *parameters.mutable_data() = 1.0;
+    std::copy_n(shape.data(), shape.size(), parameters.mutable_data() + 3);
+    std::vector<double> unit;
+    for (py::ssize_t i = 0; i < stars.size(); ++i) {
+        const auto star = *stars.data(i);
+        if (star < 0 || star >= x.size()) {
+            throw py::value_error("Forced source index is out of range");
+        }
+        const double xc = *x.data(star), yc = *y.data(star), old_amp = *amplitude.data(star);
+        if (!(xc >= 0 && xc < nx && yc >= 0 && yc < ny) || !std::isfinite(old_amp) || old_amp < 0) {
+            return py::none();
+        }
+        *parameters.mutable_data(1) = xc;
+        *parameters.mutable_data(2) = yc;
+
+        const auto footprint = forced_box(xc, yc, radius, nx, ny);
+        const auto fit = forced_box(xc, yc, fit_radius, nx, ny);
+        const auto width = footprint.x1 - footprint.x0;
+        const auto npix = (fit.x1 - fit.x0) * (fit.y1 - fit.y0);
+        if (npix < 2) {
+            return py::none();
+        }
+        unit.resize(width * (footprint.y1 - footprint.y0));
+        const auto sample_footprint = [&](const auto& profile, auto evaluate) {
+            for (auto iy = footprint.y0; iy < footprint.y1; ++iy) {
+                for (auto ix = footprint.x0; ix < footprint.x1; ++ix) {
+                    const double dx = ix - xc, dy = iy - yc;
+                    std::array<double, 1> value{};
+                    if (std::sqrt(dx * dx + dy * dy) <= radius) {
+                        for (int sy = 0; sy < osamp; ++sy) {
+                            for (int sx = 0; sx < osamp; ++sx) {
+                                evaluate(ix + (sx + 0.5) / osamp - 0.5,
+                                         iy + (sy + 0.5) / osamp - 0.5,
+                                         profile, 0, value.data());
+                            }
+                        }
+                    }
+                    unit[(iy - footprint.y0) * width + ix - footprint.x0] = value[0] * norm;
+                }
+            }
+        };
+        switch (psf_type) {
+            case 1: sample_footprint(parse_gaussian_parameters(parameters), evaluate_gaussian_sample); break;
+            case 2: sample_footprint(parse_moffat_parameters(parameters), evaluate_moffat_sample); break;
+            case 3: sample_footprint(parse_penny_parameters(parameters), evaluate_penny_sample); break;
+            case 4: sample_footprint(parse_gausspow_parameters(parameters), evaluate_gausspow_sample); break;
+            case 5: sample_footprint(parse_sersic_parameters(parameters), evaluate_sersic_sample); break;
+        }
+        const auto footprint_values = [&](auto operation) {
+            for (auto iy = footprint.y0; iy < footprint.y1; ++iy) {
+                for (auto ix = footprint.x0; ix < footprint.x1; ++ix) {
+                    operation(data[iy * nx + ix], unit[(iy - footprint.y0) * width + ix - footprint.x0]);
+                }
+            }
+        };
+        const auto fit_values = [&](auto operation) {
+            for (auto iy = fit.y0; iy < fit.y1; ++iy) {
+                for (auto ix = fit.x0; ix < fit.x1; ++ix) {
+                    const double model =
+                        iy >= footprint.y0 && iy < footprint.y1 && ix >= footprint.x0 && ix < footprint.x1
+                        ? unit[(iy - footprint.y0) * width + ix - footprint.x0] : 0.0;
+                    const auto pixel = iy * nx + ix;
+                    operation(model, data[pixel], weight[pixel]);
+                }
+            }
+        };
+        if (old_amp > 0) {
+            footprint_values([&](Real& pixel, double model) { pixel += old_amp * model; });
+        }
+        // The existing fixed-position NNLS problem has one column and is
+        // unweighted. Clip the exact scalar least-squares solution to zero.
+        double dot = 0.0, norm2 = 0.0;
+        fit_values([&](double model, double pixel, double) {
+            dot += model * pixel;
+            norm2 += model * model;
+        });
+        if (!(norm2 > 0) || !std::isfinite(dot)) {
+            return py::none();
+        }
+        const double fitted = std::max(dot / norm2, 0.0);
+        double chisq = 0.0, hessian = 0.0;
+        fit_values([&](double model, double pixel, double wt) {
+            const double error = pixel - fitted * model;
+            chisq += wt * error * error;
+            hessian += wt * model * model;
+        });
+        if (!(hessian > 0) || !std::isfinite(chisq)) {
+            return py::none();
+        }
+        out(i, 0) = fitted;
+        out(i, 1) = std::sqrt(chisq / (npix - 1) / hessian);
+        out(i, 2) = chisq / npix;
+        out(i, 3) = npix;
+        footprint_values([&](Real& pixel, double model) { pixel -= fitted * model; });
+    }
+    return py::make_tuple(std::move(residual), std::move(result));
+}
+
 py::tuple line_search_costs(
     const DoubleArray& flux,
     const DoubleArray& weight,
@@ -1471,6 +1605,8 @@ PYBIND11_MODULE(_models_cpp, module) {
                py::arg("centroid_free") = py::none());
     module.def("line_search_costs", &line_search_costs);
     module.def("sequential_sweep", &sequential_sweep);
+    module.def("forced_amplitudes_f32", &forced_amplitudes<float>);
+    module.def("forced_amplitudes_f64", &forced_amplitudes<double>);
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
         "gaussian2d",
