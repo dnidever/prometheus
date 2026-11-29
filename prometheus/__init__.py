@@ -1,6 +1,6 @@
 __all__ = ["models","getpsf","synth","groupfit","leastsquares","allfit","multifit",
            "ccddata","detection","aperture","morphology","sky","prometheus","utils","galfit","forced"]
-__version__ = '1.0.28'
+__version__ = '1.1.0'
 
 from .ccddata import CCDData
 from prometheus import prometheus as pm
