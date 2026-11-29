@@ -692,8 +692,8 @@ class GroupFitter(object):
         #   If weighted least-squares then
         #   J.T * W * J
         #   where W = I/sig_i**2
-        wt = np.diag(1/self.errflatten**2)
-        hess = mjac.T @ (wt @ mjac)
+        weights = 1 / self.errflatten**2
+        hess = mjac.T @ (weights[:, None] * mjac)
         #hess = mjac.T @ mjac  # not weighted
         # cov = H-1, covariance matrix is inverse of Hessian matrix
         cov_orig = lsq.inverse(hess)

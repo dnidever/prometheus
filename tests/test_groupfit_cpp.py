@@ -129,3 +129,24 @@ def test_native_line_search_costs_match_numpy():
         groupfit_cpp.line_search_costs(flux, weights, first, midpoint, last),
         expected, rtol=1e-13,
     )
+
+
+def test_covariance_matches_dense_weighting():
+    psf = models.PSFGaussian([1.2, 1.4, 0.1], npix=13)
+    y, x = np.mgrid[:24, :24]
+    cat = Table({"amp": [90., 60.], "x": [9.2, 12.4], "y": [9.1, 10.2]})
+    data = 25. + 0.05 * np.sin(x + y)
+    for star in cat:
+        data += psf(x, y, [star["amp"], star["x"], star["y"]])
+    image = CCDData(data, error=0.5 + 0.03 * (x + y))
+    fitter = groupfit.GroupFitter(psf, image, cat, fitradius=4)
+    fitter.pars[-1] = 0.4
+    jac = fitter.jac(None, *fitter.pars, allparams=True)
+    model = fitter.model(None, *fitter.pars, allparams=True)
+    errors = fitter.errflatten
+    residual = fitter.imflatten - fitter.skyflatten - model
+    hessian = jac.T @ (np.diag(errors**-2) @ jac)
+    scale = np.sum((residual / errors)**2) / (fitter.ntotpix - len(fitter.pars))
+
+    np.testing.assert_allclose(fitter.cov(), np.linalg.inv(hessian) * scale,
+                               rtol=1e-10, atol=1e-12)
