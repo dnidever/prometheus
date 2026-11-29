@@ -491,7 +491,6 @@ double penny2d_flux(
 
 double penny2d_fwhm(
     const py::array_t<double, py::array::c_style | py::array::forcecast>& pars) {
-    constexpr double beta = 1.2;
     const auto p = parse_penny_parameters(pars);
     const double major = std::max(p.xsigma, p.ysigma);
     const double minor = std::min(p.xsigma, p.ysigma);
@@ -500,6 +499,7 @@ double penny2d_fwhm(
         return mean_sigma * 2.35482;
     }
     const auto profile = [&p, mean_sigma](double radius) {
+        constexpr double beta = 1.2;
         const double core =
             (1.0 - p.relative_amplitude) *
             std::exp(-0.5 * radius * radius /
