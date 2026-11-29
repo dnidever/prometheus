@@ -1,0 +1,73 @@
+import numpy as np
+import pytest
+
+from prometheus import detection, sky
+from prometheus.ccddata import CCDData
+
+
+pytestmark = pytest.mark.skipif(
+    detection.detect_sources is None, reason="C++ source extraction is unavailable",
+)
+
+
+def test_native_sky_recovers_gradient_with_bright_pixels_and_mask():
+    y, x = np.mgrid[:114, :157]
+    expected = 35 + 0.017 * x - 0.026 * y
+    rng = np.random.default_rng(231)
+    data = expected + rng.normal(0, 0.5, x.shape)
+    data[10:17, 12:20] += 900
+    data[23, 7] = np.nan
+    mask = (x < 5) & (y < 35)
+    data[mask] = 3000
+    image = CCDData(data, error=np.ones_like(data), mask=mask)
+
+    actual = sky.nativesky(image, box_size=(48, 40))
+    assert actual.shape == expected.shape
+    assert np.max(np.abs(actual - expected)) < 0.2
+
+
+def test_native_detection_reports_shapes_flags_and_segmentation():
+    data = np.full((27, 30), 10.)
+    data[0:3, 0:3] += 20
+    data[11:14, 18:22] += 10
+    data[9, 9] += 500
+    data[24, 25] += 5  # rejected by minarea
+    mask = np.zeros(data.shape, dtype=bool)
+    mask[9, 9] = True
+    image = CCDData(data, error=np.ones_like(data), mask=mask)
+    catalog, labels = detection.detect(
+        image, method="native", fwhm=None, segmentation_map=True,
+    )
+    np.testing.assert_array_equal(catalog["id"], [1, 2])
+    np.testing.assert_allclose(catalog["x"], [1, 19.5], atol=1e-12)
+    np.testing.assert_allclose(catalog["y"], [1, 12], atol=1e-12)
+    np.testing.assert_array_equal(catalog["npix"], [9, 12])
+    assert catalog["flags"][0] == 8
+    assert catalog["flags"][1] == 0
+    assert labels[9, 9] == labels[24, 25] == 0
+    assert set(np.unique(labels)) == {0, 1, 2}
+    assert np.all(catalog["a"] >= catalog["b"])
+    assert {"cxx", "cyy", "cxy", "fwhm"}.issubset(catalog.colnames)
+
+
+def test_native_empty_catalog_preserves_shape_and_columns():
+    data = np.full((12, 18), 10.)
+    image = CCDData(data, error=np.ones_like(data))
+    catalog, labels = detection.nativedetect(image, segmentation_map=True)
+    assert len(catalog) == 0
+    assert "flux" in catalog.colnames
+    assert labels.shape == data.shape and not labels.any()
+
+
+def test_native_catalog_feeds_aperture_photometry():
+    from prometheus.aperture import aperphot
+
+    y, x = np.mgrid[:45, :50]
+    data = 20. + 70. * np.exp(-((x - 20.3)**2 + (y - 22.4)**2) / (2 * 1.4**2))
+    image = CCDData(data, error=np.ones_like(data), gain=1, skyfunc=sky.nativesky)
+    catalog = detection.detect(image, method="native", nsigma=3)
+    output = aperphot(image, catalog)
+
+    assert len(output) == 1
+    assert output["flux_auto"][0] > 500
+    assert np.isfinite(output["magerr_auto"][0])

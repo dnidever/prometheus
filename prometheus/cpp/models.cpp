@@ -11,6 +11,8 @@
 
 namespace py = pybind11;
 
+void bind_extraction(py::module_& module);
+
 namespace {
 
 constexpr double kPi = 3.141592653589793238462643383279502884;
@@ -1595,6 +1597,7 @@ py::tuple empirical2d(
 }  // namespace
 
 PYBIND11_MODULE(_models_cpp, module) {
+    bind_extraction(module);
     module.def("group_model_jacobian", &group_model_jacobian,
                py::arg("x"), py::arg("y"), py::arg("star_pixels"),
                py::arg("stars"), py::arg("parameters"), py::arg("psf_type"),

@@ -23,6 +23,7 @@ import logging
 import time
 import matplotlib
 from .ccddata import BoundingBox,CCDData
+from .sky import nativesky
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
 import sep
@@ -34,6 +35,59 @@ from skimage.feature import peak_local_max
 
 # Maybe x0/y0 should NOT be part of the parameters, and
 # x/y should actually just be dx/dy (relative to x0/y0)
+
+try:
+    from ._models_cpp import detect_sources
+except ImportError:
+    detect_sources = None
+
+
+def nativedetect(image, nsigma=1.5, fwhm=3.0, minarea=3, kernel=None,
+                 maskthresh=0.0, segmentation_map=False, background=None):
+    """Detect connected sources with a native threshold and optional smoothing.
+
+    Thresholds are in units of the local pixel error. A component must have
+    at least minarea connected pixels. Touching sources form one component.
+    Use fwhm=None to disable Gaussian smoothing or supply a nonnegative
+    kernel. If background is omitted, estimate it with the native mesh.
+    """
+    if detect_sources is None:
+        raise ImportError("Build the Prometheus C++ extension to use native detection")
+    if background is None:
+        background = image.sky if image._skyfunc is nativesky else nativesky(image)
+    mask = (np.empty(0, dtype=bool) if image.mask is None
+            else np.asarray(image.mask) > maskthresh)
+    if kernel is None:
+        if fwhm is None:
+            kernel = np.ones(1, dtype=np.float32)
+        else:
+            if not np.isfinite(fwhm) or fwhm <= 0:
+                raise ValueError("FWHM must be positive and finite")
+            radius = int(round(1.6 * fwhm)) // 2
+            index = np.arange(-radius, radius + 1, dtype=float)
+            kernel = np.exp(-0.5 * (index / (fwhm / 2.35))**2)
+    kernel = np.asarray(kernel, dtype=np.float32)
+    if (not np.all(np.isfinite(kernel)) or np.any(kernel < 0) or not np.any(kernel > 0)):
+        raise ValueError("The detection kernel must have finite nonnegative weights and positive sum")
+    catalog, labels = detect_sources(
+        image.data, background, image.error, mask, kernel, nsigma, minarea, segmentation_map,
+    )
+    names = ("x", "y", "a", "b", "theta", "flux", "cflux", "npix",
+             "xmin", "xmax", "ymin", "ymax", "flags", "peak", "xpeak",
+             "ypeak", "thresh", "fwhm")
+    integer_columns = {"npix", "xmin", "xmax", "ymin", "ymax", "flags", "xpeak", "ypeak"}
+    objects = Table({
+        name: catalog[:, index].astype(int) if name in integer_columns else catalog[:, index]
+        for index, name in enumerate(names)
+    })
+    objects["id"] = np.arange(1, len(objects) + 1)
+    cos, sin = np.cos(objects["theta"]), np.sin(objects["theta"])
+    a2, b2 = objects["a"]**2, objects["b"]**2
+    objects["cxx"] = cos**2 / a2 + sin**2 / b2
+    objects["cyy"] = sin**2 / a2 + cos**2 / b2
+    objects["cxy"] = 2 * cos * sin * (1 / a2 - 1 / b2)
+    return (objects, labels) if segmentation_map else objects
+
 
 def plotobj(image,objects):
     """ Plot objects on top of image."""
@@ -273,7 +327,8 @@ def peaks(image,nsigma=1.5,thresh=None):
     return objects
     
 def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
-           deblend_cont=0.000015,kernel=None,maskthresh=0.0,verbose=False):
+           deblend_cont=0.000015,kernel=None,maskthresh=0.0,verbose=False,
+           segmentation_map=False):
     """
     Detection algorithm
 
@@ -282,7 +337,7 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
     image : CCDData object
        The image to detect sources in.
     method : str, optional
-       Method to use.  Options are sep, dao, and iraf.  Default is sep.
+       Method to use.  Options are sep, native, dao, and iraf.  Default is sep.
     nsigma : float, optional
        Detection threshold in number of sigma.  Default is 1.5.
     fwhm : float, optional
@@ -307,7 +362,7 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
     objects : astropy Table
        Table of objects with centroids.
     segmap : numpy array
-       Segmentation (sep only).
+       Segmentation when requested with sep or native.
 
     Example
     -------
@@ -330,7 +385,12 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
     if method=='sep':
         return sepdetect(image,nsigma=nsigma,minarea=minarea,fwhm=fwhm,
                          maskthresh=maskthresh,deblend_nthresh=deblend_nthresh,
-                         deblend_cont=deblend_cont,kernel=kernel)
+                         deblend_cont=deblend_cont,kernel=kernel,
+                         segmentation_map=segmentation_map)
+    elif method == 'native':
+        return nativedetect(image, nsigma=nsigma, fwhm=fwhm, minarea=minarea,
+                            kernel=kernel, maskthresh=maskthresh,
+                            segmentation_map=segmentation_map)
 
 
     # DAOFinder
@@ -344,4 +404,4 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
         return objects
         
     else:
-        raise ValueError('Only sep, dao or iraf methods supported')
+        raise ValueError('Only sep, native, dao or iraf methods supported')

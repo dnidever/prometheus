@@ -18,7 +18,7 @@ setup(name="prometheus",
       ext_modules=[
           Pybind11Extension(
               "prometheus._models_cpp",
-              ["prometheus/cpp/models.cpp"],
+              ["prometheus/cpp/models.cpp", "prometheus/cpp/extraction.cpp"],
               cxx_std=17,
           ),
       ],

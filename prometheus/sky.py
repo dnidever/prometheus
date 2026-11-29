@@ -12,6 +12,26 @@ import sep
 from astropy.stats import SigmaClip
 from photutils.background import Background2D, MedianBackground, MADStdBackgroundRMS
 
+try:
+    from ._models_cpp import estimate_background
+except ImportError:
+    estimate_background = None
+
+
+def nativesky(image, box_size=(64, 64)):
+    """Estimate a masked, spatially varying sky on an (x, y) pixel mesh.
+
+    Samples in each mesh are clipped using the median absolute deviation.
+    The mesh interpolates linearly across the image. Fully masked meshes
+    use the median of the valid mesh estimates.
+    """
+    if estimate_background is None:
+        raise ImportError("Build the Prometheus C++ extension to use native sky estimation")
+    mask = np.empty(0, dtype=bool) if image.mask is None else image.mask
+    bx, by = box_size
+    return estimate_background(image.data, mask, bx, by)
+
+
 def sepsky(image,box_size=(64,64),filter_size=(3,3)):
     """ Estimate sky background using sep."""
 

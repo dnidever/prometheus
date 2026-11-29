@@ -19,6 +19,7 @@ import time
 from dlnpyutils import utils as dln
 from . import detection, aperture, models, getpsf, allfit, utils
 from .ccddata import CCDData
+from .sky import nativesky
 try:
     import __builtin__ as builtins # Python 2
 except ImportError:
@@ -41,7 +42,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
       The name of the PSF type to use.  The options are "gaussian", "moffat",
       "penny" and "gausspow".  Default is "gaussian".
     detmethod : string, optional
-      Detection method.  The options are "sep", "dao" and "iraf".
+      Detection method.  The options are "sep", "native", "dao" and "iraf".
         Default is "sep".
     iterdet : boolean, optional
       Number of iterations to use for detection.  Default is iterdet=0, meaning
@@ -121,7 +122,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         print('Image shape ',image.shape)
     
     residim = image.copy()
-    
+    native_detection = str(detmethod).lower() == 'native'
+
     # Processing steps
     #-----------------
     for niter in range(iterdet+1):
@@ -133,8 +135,15 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         #-------------
         if verbose:
             print('Step 1: Detection')
+        if native_detection:
+            residim._skyfunc = nativesky
+            residim._sky = None
         objects = detection.detect(residim,method=detmethod,
                                    nsigma=ndetsigma,verbose=verbose)
+        if native_detection and len(objects) == 0:
+            if niter == 0:
+                return None, None, None, None
+            break
         objects['ndetiter'] = niter+1
         if verbose:
             print(str(len(objects))+' objects detected')
