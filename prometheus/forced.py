@@ -18,6 +18,11 @@ try:
 except ImportError:
     forced_amplitudes_f32 = forced_amplitudes_f64 = None
 
+try:
+    from ._models_cpp import forced_recenter_f32, forced_recenter_f64
+except ImportError:
+    forced_recenter_f32 = forced_recenter_f64 = None
+
 # ALLFRAME-like forced photometry
 
 # also see multifit.py
@@ -439,12 +444,12 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     return newamp,newamp_error,deltax,deltay,chisq,npix
 
 
-def _solve_fixed_native(psf, resid, meastab, fitradius):
+def _solve_native(psf, resid, meastab, fitradius, recenter):
     data = resid.data
     if data.dtype == np.float64:
-        kernel = forced_amplitudes_f64
+        kernel = forced_recenter_f64 if recenter else forced_amplitudes_f64
     elif data.dtype == np.float32:
-        kernel = forced_amplitudes_f32
+        kernel = forced_recenter_f32 if recenter else forced_amplitudes_f32
     else:
         return None
     psf_type = groupfit_cpp._psf_types().get(type(psf))
@@ -474,10 +479,10 @@ def _solve_fixed_native(psf, resid, meastab, fitradius):
     updated, results = fitted
     for index, name in enumerate(('amp', 'amp_error', 'chisq', 'npix')):
         out[name][stars] = results[:, index]
-    out['dx'][stars] = 0.0
-    out['dy'][stars] = 0.0
+    out['dx'][stars] = results[:, 4] if recenter else 0.0
+    out['dy'][stars] = results[:, 5] if recenter else 0.0
     data[:] = updated
-    psf.niter += 2 * len(stars)  # The Python path evaluates PSFBase.model twice per source.
+    psf.niter += (3 if recenter else 2) * len(stars)
     return out, resid
 
 
@@ -515,8 +520,8 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     if fitradius is None:
         fitradius = 0.5*psf.fwhm()
     
-    if not recenter and np.isfinite(fitradius) and fitradius >= 0:
-        native = _solve_fixed_native(psf, resid, meastab, fitradius)
+    if np.isfinite(fitradius) and fitradius >= 0:
+        native = _solve_native(psf, resid, meastab, fitradius, recenter)
         if native is not None:
             return native
 

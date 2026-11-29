@@ -1435,7 +1435,107 @@ PixelBox forced_box(double x, double y, double radius, py::ssize_t nx, py::ssize
     };
 }
 
-template <typename Real>
+template <class Real, class Parse, class Evaluate>
+bool forced_centroid_step(
+    const PixelBox& fit, py::ssize_t nx, const Real* data, const double* weights,
+    DoubleArray& parameters, double old_amp, double xc, double yc, double radius,
+    int osamp, Parse parse, Evaluate evaluate,
+    double& amplitude, double& dx, double& dy, double& variance_factor) {
+    const LocalVector initial{old_amp > 0 ? old_amp : 1.0, xc, yc, 0};
+    const double norm = 1.0 / (osamp * osamp);
+    const auto visit = [&](const LocalVector& trial, int derivatives, auto consume) {
+        std::copy_n(trial.begin(), 3, parameters.mutable_data());
+        const auto profile = parse(parameters);
+        for (auto iy = fit.y0; iy < fit.y1; ++iy) {
+            for (auto ix = fit.x0; ix < fit.x1; ++ix) {
+                std::array<double, 4> values{};
+                for (int sy = 0; sy < osamp; ++sy) {
+                    for (int sx = 0; sx < osamp; ++sx) {
+                        evaluate(ix + (sx + 0.5) / osamp - 0.5,
+                                 iy + (sy + 0.5) / osamp - 0.5,
+                                 profile, derivatives, values.data());
+                    }
+                }
+                const double rx = ix - trial[1], ry = iy - trial[2];
+                if (std::sqrt(rx*rx + ry*ry) > radius) {
+                    values[0] = 0;
+                }
+                const auto pixel = iy * nx + ix;
+                consume(data[pixel] - values[0] * norm - trial[3], weights[pixel],
+                        LocalVector{values[1]*norm, values[2]*norm, values[3]*norm, 1});
+            }
+        }
+    };
+
+    std::array<LocalVector, 4> weighted_normal{}, covariance_normal{};
+    LocalVector rhs{}, step{}, inverse_column{};
+    double start_cost = 0;
+    visit(initial, 3, [&](double residual, double w, const LocalVector& jac) {
+        start_cost += residual * residual * w;
+        for (int a = 0; a < 4; ++a) {
+            const double weighted = jac[a] * w;
+            rhs[a] += weighted * residual * w;
+            for (int b = 0; b <= a; ++b) {
+                covariance_normal[a][b] += weighted * jac[b];
+                weighted_normal[a][b] += weighted * jac[b] * w;
+            }
+        }
+    });
+    // The existing QR path scales both the Jacobian and residual by w.
+    // Its uncertainty calculation uses a separate, singly weighted Hessian.
+    if (!solve_star_step(weighted_normal, rhs, 4, step) ||
+        !solve_star_step(covariance_normal, LocalVector{1, 0, 0, 0}, 4, inverse_column)) {
+        return false;
+    }
+    const auto trial_cost = [&](double fraction) {
+        auto trial = initial;
+        for (int k = 0; k < 4; ++k) {
+            trial[k] += fraction * step[k];
+        }
+        double cost = 0;
+        visit(trial, 0, [&](double residual, double w, const auto&) {
+            cost += residual * residual * w;
+        });
+        return cost;
+    };
+    const double midpoint = trial_cost(0.5) - start_cost;
+    const double endpoint = trial_cost(1.0) - start_cost;
+    if (!std::isfinite(start_cost) || !std::isfinite(midpoint) || !std::isfinite(endpoint)) {
+        return false;
+    }
+    const double alpha = (endpoint - 4 * midpoint) / (4 * (endpoint - 2 * midpoint));
+    const double fraction = std::isfinite(alpha) ? std::clamp(alpha, 0.0, 1.0) : 1.0;
+
+    // Mirror PSFBase.steps and newpars: limit the proposed step, halve at
+    // most three times when crossing a bound, then clamp the final position.
+    const std::array<double, 3> lower{0, static_cast<double>(fit.x0), static_cast<double>(fit.y0)};
+    const std::array<double, 3> upper{std::numeric_limits<double>::infinity(),
+        static_cast<double>(fit.x1 - 1), static_cast<double>(fit.y1 - 1)};
+    std::array<double, 3> bounds_step{initial[0] * 0.5, 0.5, 0.5}, fitted{};
+    for (int k = 0; k < 3; ++k) {
+        const auto in_bounds = [&](double v) { return v > lower[k] && v < upper[k]; };
+        const double original_limit = bounds_step[k];
+        for (int direction : {-1, 1}) {
+            bool crosses_bound = !in_bounds(initial[k] + direction * original_limit);
+            for (int retry = 0; retry < 3 && crosses_bound; ++retry) {
+                bounds_step[k] *= 0.5;
+                crosses_bound = !in_bounds(initial[k] + direction * bounds_step[k]);
+            }
+        }
+        double delta = std::clamp(step[k] * fraction, -bounds_step[k], bounds_step[k]);
+        for (int retry = 0; retry < 3 && !in_bounds(initial[k] + delta); ++retry) {
+            delta *= 0.5;
+        }
+        fitted[k] = std::clamp(initial[k] + delta, lower[k] + 1e-30, upper[k] - 1e-30);
+    }
+    amplitude = fitted[0];
+    dx = fitted[1] - xc;
+    dy = fitted[2] - yc;
+    variance_factor = inverse_column[0];
+    return true;
+}
+
+template <typename Real, bool Recenter = false>
 py::object forced_amplitudes(
     const py::array_t<Real, py::array::c_style | py::array::forcecast>& image,
     const DoubleArray& weights, const DoubleArray& x, const DoubleArray& y,
@@ -1452,7 +1552,7 @@ py::object forced_amplitudes(
     const auto ny = image.shape(0), nx = image.shape(1);
     // Keep the original image intact if any source needs the Python fallback.
     py::array_t<Real> residual({ny, nx}, image.data());
-    DoubleArray result({stars.size(), py::ssize_t{4}});
+    DoubleArray result({stars.size(), Recenter ? py::ssize_t{6} : py::ssize_t{4}});
     auto out = result.mutable_unchecked<2>();
     auto* data = residual.mutable_data();
     const auto* weight = weights.data();
@@ -1470,6 +1570,7 @@ py::object forced_amplitudes(
         if (!(xc >= 0 && xc < nx && yc >= 0 && yc < ny) || !std::isfinite(old_amp) || old_amp < 0) {
             return py::none();
         }
+        *parameters.mutable_data() = 1.0;
         *parameters.mutable_data(1) = xc;
         *parameters.mutable_data(2) = yc;
 
@@ -1477,7 +1578,8 @@ py::object forced_amplitudes(
         const auto fit = forced_box(xc, yc, fit_radius, nx, ny);
         const auto width = footprint.x1 - footprint.x0;
         const auto npix = (fit.x1 - fit.x0) * (fit.y1 - fit.y0);
-        if (npix < 2) {
+        if (npix <= (Recenter ? 4 : 1) ||
+            (Recenter && (fit.x1 - fit.x0 < 2 || fit.y1 - fit.y0 < 2))) {
             return py::none();
         }
         unit.resize(width * (footprint.y1 - footprint.y0));
@@ -1527,17 +1629,36 @@ py::object forced_amplitudes(
         if (old_amp > 0) {
             footprint_values([&](Real& pixel, double model) { pixel += old_amp * model; });
         }
-        // The existing fixed-position NNLS problem has one column and is
-        // unweighted. Clip the exact scalar least-squares solution to zero.
-        double dot = 0.0, norm2 = 0.0;
-        fit_values([&](double model, double pixel, double) {
-            dot += model * pixel;
-            norm2 += model * model;
-        });
-        if (!(norm2 > 0) || !std::isfinite(dot)) {
-            return py::none();
+        double fitted = 0, dx = 0, dy = 0, variance_factor = 0;
+        if constexpr (Recenter) {
+            const auto solve = [&](auto parse, auto evaluate) {
+                return forced_centroid_step(fit, nx, data, weight, parameters,
+                                            old_amp, xc, yc, radius, osamp, parse, evaluate,
+                                            fitted, dx, dy, variance_factor);
+            };
+            bool solved = false;
+            switch (psf_type) {
+                case 1: solved = solve(parse_gaussian_parameters, evaluate_gaussian_sample); break;
+                case 2: solved = solve(parse_moffat_parameters, evaluate_moffat_sample); break;
+                case 3: solved = solve(parse_penny_parameters, evaluate_penny_sample); break;
+                case 4: solved = solve(parse_gausspow_parameters, evaluate_gausspow_sample); break;
+                case 5: solved = solve(parse_sersic_parameters, evaluate_sersic_sample); break;
+            }
+            if (!solved) {
+                return py::none();
+            }
+        } else {
+            // The fixed-position NNLS problem has one unweighted column.
+            double dot = 0, norm2 = 0;
+            fit_values([&](double model, double pixel, double) {
+                dot += model * pixel;
+                norm2 += model * model;
+            });
+            if (!(norm2 > 0) || !std::isfinite(dot)) {
+                return py::none();
+            }
+            fitted = std::max(dot / norm2, 0.0);
         }
-        const double fitted = std::max(dot / norm2, 0.0);
         double chisq = 0.0, hessian = 0.0;
         fit_values([&](double model, double pixel, double wt) {
             const double error = pixel - fitted * model;
@@ -1548,9 +1669,16 @@ py::object forced_amplitudes(
             return py::none();
         }
         out(i, 0) = fitted;
-        out(i, 1) = std::sqrt(chisq / (npix - 1) / hessian);
+        out(i, 1) = Recenter ? std::sqrt(chisq / (npix - 4) * variance_factor)
+                            : std::sqrt(chisq / (npix - 1) / hessian);
         out(i, 2) = chisq / npix;
         out(i, 3) = npix;
+        if constexpr (Recenter) {
+            out(i, 4) = dx;
+            out(i, 5) = dy;
+        }
+        // The outer astrometry loop consumes dx/dy. This residual still
+        // substitutes the new amplitude at the catalog coordinates.
         footprint_values([&](Real& pixel, double model) { pixel -= fitted * model; });
     }
     return py::make_tuple(std::move(residual), std::move(result));
@@ -1732,6 +1860,8 @@ PYBIND11_MODULE(_models_cpp, module) {
     module.def("profile_psf_stars", &profile_psf_stars);
     module.def("forced_amplitudes_f32", &forced_amplitudes<float>);
     module.def("forced_amplitudes_f64", &forced_amplitudes<double>);
+    module.def("forced_recenter_f32", &forced_amplitudes<float, true>);
+    module.def("forced_recenter_f64", &forced_amplitudes<double, true>);
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
         "gaussian2d",
