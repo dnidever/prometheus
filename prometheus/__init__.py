@@ -1,5 +1,5 @@
 __all__ = ["models","getpsf","synth","groupfit","leastsquares","allfit","multifit",
-           "ccddata","detection","aperture","sky","prometheus","utils","galfit","forced"]
+           "ccddata","detection","aperture","morphology","sky","prometheus","utils","galfit","forced"]
 __version__ = '1.0.27'
 
 from .ccddata import CCDData

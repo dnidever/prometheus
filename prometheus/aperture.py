@@ -122,9 +122,69 @@ def circaperphot(im,positions,rap=[5.0],rbin=None,rbout=None):
     
 
 
-def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0):
+try:
+    from ._models_cpp import measure_apertures
+except ImportError:
+    measure_apertures = None
+
+
+def native_aperphot(image, objects, aper=(3.0,), gain=None, mag_zeropoint=25.0,
+                    *, subpixels=5, background=None):
+    """Measure circular apertures and a Kron-style adaptive aperture in C++.
+
+    Areas use subpixel overlap. The uncertainty uses the image error map and
+    treats pixels as independent. Supply a gain only if that map excludes
+    source Poisson variance. The native flags are edge=1, masked=2 and empty=4.
+    The adaptive aperture uses catalog a/b/theta when present and otherwise
+    uses a 1.75-pixel circular aperture.
     """
-    Aperture photometry using sep.
+    if measure_apertures is None:
+        raise ImportError("Build the Prometheus C++ extension for native aperture photometry")
+    if not isinstance(image, CCDData):
+        raise ValueError("Image must be a CCDData object")
+    if gain is not None and (not np.isfinite(gain) or gain <= 0):
+        raise ValueError("Gain must be positive and finite")
+    if background is None:
+        background = image.sky
+    mask = np.empty(0, dtype=bool) if image.mask is None else image.mask
+    defaults = np.zeros(len(objects))
+    coords = np.column_stack((
+        objects["x"], objects["y"],
+        *(objects[name] if name in objects.colnames else defaults for name in ("a", "b", "theta")),
+    ))
+    out = objects.copy()
+    data, background, error = (
+        np.ascontiguousarray(array, dtype=np.float64)
+        for array in (image.data, background, image.error)
+    )
+
+    def measure(radius, adaptive):
+        return measure_apertures(data, background, error, mask, coords,
+                                 radius, subpixels, 0.0 if gain is None else gain, adaptive)
+
+    def save(values, suffix):
+        flux, error, area, flag, _ = values.T
+        out["flux_" + suffix] = flux
+        out["fluxerr_" + suffix] = error
+        out["area_" + suffix] = area
+        out["flag_" + suffix] = flag.astype(int)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out["mag_" + suffix] = np.where(flux > 0, mag_zeropoint - 2.5 * np.log10(flux), np.nan)
+            out["magerr_" + suffix] = np.where(flux > 0, (2.5 / np.log(10)) * error / flux, np.nan)
+
+    for i, radius in enumerate(np.atleast_1d(aper), start=1):
+        save(measure(radius, False), f"aper{i}")
+    auto = measure(1.75, True)
+    save(auto, "auto")
+    out["kronrad"] = auto[:, 4]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["snr"] = out["flux_auto"] / out["fluxerr_auto"]
+    return out
+
+
+def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0,*,method="sep"):
+    """
+    Aperture photometry using SEP or the native backend.
 
     Parameters
     ----------
@@ -138,6 +198,8 @@ def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0):
        The gain.  Default is 1.
     mag_zeropoint : float
        The magnitude zero-point to use. Default is 25.
+    method : {"sep", "native"}, optional
+       Aperture backend. Default is "sep".
 
     Returns
     -------
@@ -151,6 +213,11 @@ def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0):
     phot = aperphot(im,objects)
 
     """
+
+    if method == "native":
+        return native_aperphot(image, objects, aper, gain, mag_zeropoint)
+    if method != "sep":
+        raise ValueError("Aperture photometry supports sep and native methods")
 
     if isinstance(image,CCDData) is False:
         raise ValueError("Image must be a CCDData object")

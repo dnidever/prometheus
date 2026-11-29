@@ -42,8 +42,9 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
       The name of the PSF type to use.  The options are "gaussian", "moffat",
       "penny" and "gausspow".  Default is "gaussian".
     detmethod : string, optional
-      Detection method.  The options are "sep", "native", "dao" and "iraf".
-        Default is "sep".
+      Detection method. The options are "sep", "native", "dao" and "iraf".
+      "native" also selects native background and aperture measurements for
+      the detection images. Default is "sep".
     iterdet : boolean, optional
       Number of iterations to use for detection.  Default is iterdet=0, meaning
        detection is only performed once.
@@ -152,7 +153,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         #-----------------------
         if verbose:
             print('Step 2: Aperture photometry')    
-        objects = aperture.aperphot(residim,objects)
+        objects = aperture.aperphot(residim, objects, method="native" if native_detection else "sep")
         nobjects = len(objects)
         # Bright and faint limit, use 5th and 95th percentile
         if niter==0:

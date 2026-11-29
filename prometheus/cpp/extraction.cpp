@@ -309,9 +309,266 @@ py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage
     }
     return py::make_tuple(std::move(catalog), std::move(labels));
 }
+using MeasurementArray = py::array_t<double, py::array::c_style | py::array::forcecast>;
+using Labels = py::array_t<std::int64_t, py::array::c_style | py::array::forcecast>;
+
+constexpr int edge_flag = 1, masked_flag = 2, empty_flag = 4;
+constexpr int neighbor_flag = 8, unresolved_flag = 16;
+
+struct Window {
+    Index x0, x1, y0, y1;
+    bool clipped;
+};
+
+Window window(double x, double y, double rx, double ry, Index nx, Index ny) {
+    const auto limit = [](double value, Index size) {
+        return static_cast<Index>(std::clamp(value, 0.0, static_cast<double>(size)));
+    };
+    return {limit(std::ceil(x - rx - 0.5), nx), limit(std::floor(x + rx + 0.5) + 1, nx),
+            limit(std::ceil(y - ry - 0.5), ny), limit(std::floor(y + ry + 0.5) + 1, ny),
+            x - rx < -0.5 || y - ry < -0.5 || x + rx > nx - 0.5 || y + ry > ny - 0.5};
+}
+
+MeasurementArray morphology(const MeasurementArray& data, const MeasurementArray& sky,
+                            const Mask& mask, const MeasurementArray& coords,
+                            const Labels& segmentation, const Labels& ids,
+                            double radius, double psf_sigma) {
+    if (data.ndim() != 2 || !image_shape(sky, data.shape(0), data.shape(1)) ||
+        coords.ndim() != 2 || coords.shape(1) != 2 || ids.ndim() != 1 ||
+        ids.size() != coords.shape(0) || !std::isfinite(radius) || radius <= 0 ||
+        !std::isfinite(psf_sigma) || psf_sigma < 0) {
+        throw py::value_error("Invalid source morphology inputs");
+    }
+    const Index ny = data.shape(0), nx = data.shape(1);
+    const auto* excluded = mask_data(mask, ny, nx);
+    if (segmentation.size() && !image_shape(segmentation, ny, nx)) {
+        throw py::value_error("Segmentation must match the image");
+    }
+    const auto* labels = segmentation.size() ? segmentation.data() : nullptr;
+    const auto* image = data.data();
+    const auto* background = sky.data();
+    MeasurementArray result({coords.shape(0), Index{10}});
+    auto out = result.mutable_unchecked<2>();
+    auto xy = coords.unchecked<2>();
+    const auto* source_id = ids.data();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    py::gil_scoped_release release;
+    std::vector<std::array<double, 3>> samples;
+    std::vector<std::pair<double, double>> radial_flux;
+    for (Index i = 0; i < coords.shape(0); ++i) {
+        const double x = xy(i, 0), y = xy(i, 1);
+        std::fill_n(&out(i, 0), 9, nan);
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            out(i, 9) = empty_flag;
+            continue;
+        }
+        const auto box = window(x, y, radius, radius, nx, ny);
+        int flags = box.clipped ? edge_flag : 0;
+        samples.clear();
+        double total = 0, dx_sum = 0, dy_sum = 0;
+        for (Index iy = box.y0; iy < box.y1; ++iy) {
+            for (Index ix = box.x0; ix < box.x1; ++ix) {
+                const double dx = ix - x, dy = iy - y;
+                if (dx * dx + dy * dy > radius * radius) {
+                    continue;
+                }
+                const auto p = iy * nx + ix;
+                if (labels && labels[p] != 0 && labels[p] != source_id[i]) {
+                    flags |= neighbor_flag;
+                    continue;
+                }
+                const double value = image[p] - background[p];
+                if ((excluded && excluded[p]) || !std::isfinite(value)) {
+                    flags |= masked_flag;
+                    continue;
+                }
+                if (value > 0) {
+                    samples.push_back({dx, dy, value});
+                    total += value;
+                    dx_sum += dx * value;
+                    dy_sum += dy * value;
+                }
+            }
+        }
+        if (!(total > 0)) {
+            out(i, 9) = flags | empty_flag;
+            continue;
+        }
+        const double cx = dx_sum / total, cy = dy_sum / total;
+        double xx = 0, yy = 0, cross = 0;
+        radial_flux.clear();
+        for (const auto& [dx, dy, value] : samples) {
+            const double vx = dx - cx, vy = dy - cy;
+            xx += vx * vx * value;
+            yy += vy * vy * value;
+            cross += vx * vy * value;
+            radial_flux.emplace_back(std::hypot(vx, vy), value);
+        }
+        xx = xx / total - psf_sigma * psf_sigma;
+        yy = yy / total - psf_sigma * psf_sigma;
+        cross /= total;
+        const double delta = std::hypot(xx - yy, 2 * cross);
+        const double major = (xx + yy + delta) / 2, minor = (xx + yy - delta) / 2;
+        out(i, 0) = x + cx;
+        out(i, 1) = y + cy;
+        if (major > 0 && minor > 0) {
+            out(i, 2) = std::sqrt(major);
+            out(i, 3) = std::sqrt(minor);
+            out(i, 4) = 0.5 * std::atan2(2 * cross, xx - yy);
+            out(i, 5) = 1 - std::sqrt(minor / major);
+        } else {
+            flags |= unresolved_flag;
+        }
+        std::sort(radial_flux.begin(), radial_flux.end());
+        double sum = 0.0, previous_radius = 0.0;
+        for (const auto& [r, value] : radial_flux) {
+            if (sum + value >= 0.5 * total) {
+                out(i, 6) = previous_radius + (r - previous_radius) * (0.5 * total - sum) / value;
+                break;
+            }
+            sum += value;
+            previous_radius = r;
+        }
+        out(i, 7) = total;
+        out(i, 8) = samples.size();
+        out(i, 9) = flags;
+    }
+    return result;
+}
+
+MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray& sky,
+                           const MeasurementArray& errors, const Mask& mask,
+                           const MeasurementArray& coords, double radius, int subpixels,
+                           double gain, bool adaptive) {
+    if (data.ndim() != 2 || !image_shape(sky, data.shape(0), data.shape(1)) ||
+        !image_shape(errors, data.shape(0), data.shape(1)) || coords.ndim() != 2 ||
+        coords.shape(1) != 5 || !std::isfinite(radius) || radius <= 0 ||
+        subpixels < 1 || subpixels > 32 || !std::isfinite(gain) || gain < 0) {
+        throw py::value_error("Invalid aperture photometry inputs");
+    }
+    const Index ny = data.shape(0), nx = data.shape(1);
+    const auto* excluded = mask_data(mask, ny, nx);
+    const auto* image = data.data();
+    const auto* background = sky.data();
+    const auto* noise = errors.data();
+    MeasurementArray result({coords.shape(0), Index{5}});
+    auto out = result.mutable_unchecked<2>();
+    auto sources = coords.unchecked<2>();
+    const double fraction = 1.0 / (subpixels * subpixels);
+    py::gil_scoped_release release;
+    for (Index i = 0; i < coords.shape(0); ++i) {
+        const double x = sources(i, 0), y = sources(i, 1);
+        if (!std::isfinite(x) || !std::isfinite(y)) {
+            out(i, 0) = out(i, 1) = out(i, 4) = std::numeric_limits<double>::quiet_NaN();
+            out(i, 2) = 0;
+            out(i, 3) = empty_flag;
+            continue;
+        }
+        const double a = sources(i, 2), b = sources(i, 3), theta = sources(i, 4);
+        double ax = radius, by = radius, ca = 1, sa = 0, kron = 0;
+        int flags = 0;
+        if (adaptive && a > 0 && b > 0 && std::isfinite(a) &&
+            std::isfinite(b) && std::isfinite(theta)) {
+            const double c = std::cos(theta), s = std::sin(theta);
+            const double inv_a = 1 / a, inv_b = 1 / b;
+            const auto region = window(x, y, 6 * std::hypot(a*c, b*s),
+                                       6 * std::hypot(a*s, b*c), nx, ny);
+            if (region.clipped) {
+                flags |= edge_flag;
+            }
+            double sum = 0, rsum = 0;
+            for (Index iy = region.y0; iy < region.y1; ++iy) {
+                for (Index ix = region.x0; ix < region.x1; ++ix) {
+                    const double dx = ix - x, dy = iy - y;
+                    const double u = (c*dx + s*dy) * inv_a;
+                    const double v = (c*dy - s*dx) * inv_b;
+                    const double r2 = u*u + v*v;
+                    if (r2 > 36) {
+                        continue;
+                    }
+                    const auto p = iy * nx + ix;
+                    const double value = image[p] - background[p];
+                    if ((excluded && excluded[p]) || !std::isfinite(value)) {
+                        flags |= masked_flag;
+                        continue;
+                    }
+                    sum += value;
+                    rsum += value * std::sqrt(r2);
+                }
+            }
+            kron = sum > 0 ? std::max(rsum / sum, 0.0) : 0;
+            if (kron * std::sqrt(a * b) >= radius) {
+                ax = 2.5 * kron * a;
+                by = 2.5 * kron * b;
+                ca = c;
+                sa = s;
+            }
+        }
+        const auto box = window(x, y, std::hypot(ax*ca, by*sa), std::hypot(ax*sa, by*ca), nx, ny);
+        if (box.clipped) {
+            flags |= edge_flag;
+        }
+        const double inv_ax = 1 / ax, inv_by = 1 / by;
+        const auto norm = [&](double dx, double dy) {
+            const double u = (ca*dx + sa*dy) * inv_ax, v = (ca*dy - sa*dx) * inv_by;
+            return u*u + v*v;
+        };
+        const double corner = std::sqrt(0.5) / std::min(ax, by);
+        const double inside = std::max(1 - corner, 0.0), outside = 1 + corner;
+        double flux = 0, variance = 0, area = 0;
+        for (Index iy = box.y0; iy < box.y1; ++iy) {
+            for (Index ix = box.x0; ix < box.x1; ++ix) {
+                const double dx = ix - x, dy = iy - y;
+                const double center = norm(dx, dy);
+                if (center > outside * outside) {
+                    continue;
+                }
+                double coverage = 1.0;
+                if (center >= inside * inside) {
+                    int count = 0;
+                    for (int sy = 0; sy < subpixels; ++sy) {
+                        for (int sx = 0; sx < subpixels; ++sx) {
+                            count += norm(dx + (sx + 0.5)/subpixels - 0.5,
+                                          dy + (sy + 0.5)/subpixels - 0.5) <= 1;
+                        }
+                    }
+                    coverage = count * fraction;
+                }
+                if (coverage == 0) {
+                    continue;
+                }
+                const Index p = iy * nx + ix;
+                const double value = image[p] - background[p], error = noise[p];
+                if ((excluded && excluded[p]) || !std::isfinite(value) ||
+                    !std::isfinite(error) || error < 0) {
+                    flags |= masked_flag;
+                    continue;
+                }
+                area += coverage;
+                flux += coverage * value;
+                const double poisson = gain > 0 ? std::max(value, 0.0) / gain : 0.0;
+                variance += coverage * coverage * (error*error + poisson);
+            }
+        }
+        if (area == 0) {
+            out(i, 0) = out(i, 1) = std::numeric_limits<double>::quiet_NaN();
+            flags |= empty_flag;
+        } else {
+            out(i, 0) = flux;
+            out(i, 1) = std::sqrt(variance);
+        }
+        out(i, 2) = area;
+        out(i, 3) = flags;
+        out(i, 4) = kron;
+    }
+    return result;
+}
+
 }  // namespace
 
 void bind_extraction(py::module_& module) {
     module.def("estimate_background", &background);
     module.def("detect_sources", &detect);
+    module.def("measure_morphology", &morphology);
+    module.def("measure_apertures", &apertures);
 }
