@@ -17,7 +17,7 @@ from astropy.io import fits
 from astropy.table import Table
 from . import allfit
 
-def ast(image,psf,atab,detmethod='sep',iterdet=0,ndetsigma=1.5,snrthresh=5,
+def ast(image,psf,atab,detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         fitradius=None,recenter=True,apcorr=False,timestamp=False,verbose=False):
         
     """

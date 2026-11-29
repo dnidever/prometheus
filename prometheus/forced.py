@@ -10,8 +10,18 @@ from astropy.time import Time
 from astropy.table import Table,vstack,hstack
 from scipy import optimize
 import astropy.units as u
-from . import groupfit,allfit,models,leastsquares as lsq
+from . import groupfit, allfit, models, groupfit_cpp, leastsquares as lsq
 from .ccddata import CCDData
+
+try:
+    from ._models_cpp import forced_amplitudes_f32, forced_amplitudes_f64
+except ImportError:
+    forced_amplitudes_f32 = forced_amplitudes_f64 = None
+
+try:
+    from ._models_cpp import forced_recenter_f32, forced_recenter_f64
+except ImportError:
+    forced_recenter_f32 = forced_recenter_f64 = None
 
 # ALLFRAME-like forced photometry
 
@@ -416,7 +426,8 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     # Calculate uncertainties
     dy = flux.ravel()-newm.ravel()    
     if recenter==False:
-        jac = np.atleast_2d(newm.ravel()/newamp).T  # jacobian of the amplitude is just the model without the amp
+        # The fixed-position model is linear in amplitude, including at zero.
+        jac = np.atleast_2d(m.ravel() / initpar[0]).T
         cov = lsq.jac_covariance(jac,dy,wt.ravel())
         perror = np.sqrt(np.diag(cov))
         newamp_error = perror[0]
@@ -431,6 +442,48 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     #    import pdb; pdb.set_trace()
     
     return newamp,newamp_error,deltax,deltay,chisq,npix
+
+
+def _solve_native(psf, resid, meastab, fitradius, recenter):
+    data = resid.data
+    if data.dtype == np.float64:
+        kernel = forced_recenter_f64 if recenter else forced_amplitudes_f64
+    elif data.dtype == np.float32:
+        kernel = forced_recenter_f32 if recenter else forced_amplitudes_f32
+    else:
+        return None
+    psf_type = groupfit_cpp._psf_types().get(type(psf))
+    if (kernel is None or psf_type is None or psf.haslookup or psf.verbose
+            or not data.flags.writeable or getattr(resid, '_error', None) is None
+            or getattr(resid, '_sky', None) is None):
+        return None
+    if not {'amp', 'x', 'y', 'sky', 'converged', 'dx', 'dy', 'amp_error',
+            'chisq', 'npix'}.issubset(meastab.colnames):
+        return None
+    if meastab['amp'].dtype != np.float64 or any(
+        np.ma.isMaskedArray(meastab[name]) for name in ('amp', 'x', 'y', 'converged')
+    ):
+        return None
+
+    stars = np.flatnonzero(~np.asarray(meastab['converged'], dtype=bool))
+    out = meastab.copy()
+    if not stars.size:
+        return out, resid
+    weights = 1.0 / np.maximum(resid.error, 1)**2
+    fitted = kernel(
+        data, weights, meastab['x'], meastab['y'], meastab['amp'], stars,
+        fitradius, psf_type, psf.params, psf.radius, 4 if psf.binned is True else 1,
+    )
+    if fitted is None:
+        return None
+    updated, results = fitted
+    for index, name in enumerate(('amp', 'amp_error', 'chisq', 'npix')):
+        out[name][stars] = results[:, index]
+    out['dx'][stars] = results[:, 4] if recenter else 0.0
+    out['dy'][stars] = results[:, 5] if recenter else 0.0
+    data[:] = updated
+    psf.niter += (3 if recenter else 2) * len(stars)
+    return out, resid
 
 
 def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
@@ -467,6 +520,11 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     if fitradius is None:
         fitradius = 0.5*psf.fwhm()
     
+    if np.isfinite(fitradius) and fitradius >= 0:
+        native = _solve_native(psf, resid, meastab, fitradius, recenter)
+        if native is not None:
+            return native
+
     nmeas = len(meastab)
     out = meastab.copy()
 
@@ -480,14 +538,15 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
         # Only fit stars that have not converged yet
         if meastab['converged'][i]==False:
         
+            star = meastab[i:i+1]
             # Add the previous best-fit model back in to the image
             #  this will be skipped on the first iterations since all amps are zero
             if meastab['amp'][i] > 0:
                 # nocopy=True will change in place
-                _ = psf.add(resid.data,meastab[i:i+1],nocopy=True)
+                _ = psf.add(resid.data,star,nocopy=True)
 
             # Solve single flux
-            newamp,newamp_error,dx,dy,chisq,npix = solveone(psf,resid,meastab[i:i+1],fitradius=fitradius,recenter=recenter)
+            newamp,newamp_error,dx,dy,chisq,npix = solveone(psf,resid,star,fitradius=fitradius,recenter=recenter)
             
             # Save the results
             out['amp'][i] = newamp

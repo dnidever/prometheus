@@ -226,7 +226,7 @@ class CCDData(CCD):
         if skyfunc is not None:
             self._skyfunc = skyfunc
         else:
-            self._skyfunc = psky.sepsky
+            self._skyfunc = psky.nativesky
 
         # Gain
         self._gain = gain
@@ -499,8 +499,8 @@ class CCDData(CCD):
 
         # Let the other methods handle slicing.
         kwargs = self._slice(item)
-        new = self.__class__(**kwargs)
-        
+        new = self.__class__(skyfunc=self._skyfunc, **kwargs)
+
         # Deal with error
         if self._error is not None:
             new._error = self._error[item]
@@ -915,7 +915,8 @@ class CCDData(CCD):
         """
         Return a copy of the CCDData object.
         """
-        return self.__class__(self, copy=True, error=self._error, gain=self._gain, rdnoise=self._rdnoise)
+        return self.__class__(self, copy=True, error=self._error, gain=self._gain,
+                              rdnoise=self._rdnoise, skyfunc=self._skyfunc)
 
     def write(self,outfile,overwrite=True):
         """

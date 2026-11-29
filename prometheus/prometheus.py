@@ -19,6 +19,7 @@ import time
 from dlnpyutils import utils as dln
 from . import detection, aperture, models, getpsf, allfit, utils
 from .ccddata import CCDData
+from .sky import sepsky
 try:
     import __builtin__ as builtins # Python 2
 except ImportError:
@@ -26,10 +27,10 @@ except ImportError:
 
     
 # run PSF fitting on an image
-def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthresh=5,
+def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
-        timestamp=False,verbose=False):
+        timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False):
     """
     Run PSF photometry on an image.
 
@@ -41,8 +42,11 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
       The name of the PSF type to use.  The options are "gaussian", "moffat",
       "penny" and "gausspow".  Default is "gaussian".
     detmethod : string, optional
-      Detection method.  The options are "sep", "dao" and "iraf".
-        Default is "sep".
+      Detection method. The options are "sep", "native", "dao" and "iraf".
+      "native" also selects native background and aperture measurements for
+      the detection images. Default is "native".
+    native_deblend : bool, optional
+       Split touching sources when using the native detector. Default is False.
     iterdet : boolean, optional
       Number of iterations to use for detection.  Default is iterdet=0, meaning
        detection is only performed once.
@@ -73,6 +77,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
        Allow the centroids to be fit.  Default is True.
     reject : boolean, optional
        When constructin the PSF, reject PSF stars with high RMS values.  Default is False.
+    psfrobust : bool, optional
+       Use the C++ robust analytic PSF estimator. Default is False.
     apcorr : boolean, optional
        Apply aperture correction.  Default is False.
     timestamp : boolean, optional
@@ -121,7 +127,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         print('Image shape ',image.shape)
     
     residim = image.copy()
-    
+    sep_detection = str(detmethod).lower() == 'sep'
+
     # Processing steps
     #-----------------
     for niter in range(iterdet+1):
@@ -133,8 +140,15 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         #-------------
         if verbose:
             print('Step 1: Detection')
+        if sep_detection:
+            residim._skyfunc = sepsky
+            residim._sky = None
         objects = detection.detect(residim,method=detmethod,
-                                   nsigma=ndetsigma,verbose=verbose)
+                                   nsigma=ndetsigma,verbose=verbose,native_deblend=native_deblend)
+        if len(objects) == 0:
+            if niter == 0:
+                return None, None, None, None
+            break
         objects['ndetiter'] = niter+1
         if verbose:
             print(str(len(objects))+' objects detected')
@@ -143,7 +157,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         #-----------------------
         if verbose:
             print('Step 2: Aperture photometry')    
-        objects = aperture.aperphot(residim,objects)
+        objects = aperture.aperphot(residim, objects, method="sep" if sep_detection else "native")
         nobjects = len(objects)
         # Bright and faint limit, use 5th and 95th percentile
         if niter==0:
@@ -187,7 +201,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
             # run getpsf
             psf,psfpars,psfperror,psfcat = getpsf.getpsf(initpsf,image,psfobj,fitradius=psffitradius,
                                                          lookup=lookup,lorder=lorder,subnei=psfsubnei,
-                                                         allcat=objects,reject=reject,verbose=(verbose>=2))
+                                                         allcat=objects,reject=reject,verbose=(verbose>=2),
+                                                         robust=psfrobust)
 
             # Trim the PSF
             if psftrim is not None:

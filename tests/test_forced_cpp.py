@@ -1,0 +1,67 @@
+import numpy as np
+import pytest
+from astropy.table import Table
+
+from prometheus import forced, models
+from prometheus.ccddata import CCDData
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("binned", [False, True])
+@pytest.mark.parametrize("recenter", [False, True])
+def test_forced_native_matches_python(monkeypatch, dtype, binned, recenter):
+    prefix = "forced_recenter" if recenter else "forced_amplitudes"
+    kernel_name = prefix + ("_f32" if dtype == np.float32 else "_f64")
+    kernel = getattr(forced, kernel_name)
+    if kernel is None:
+        pytest.skip("C++ forced photometry is unavailable")
+    psf = models.PSFGaussian([1.2, 1.4, 0.2], npix=15, binned=binned)
+    y, x = np.mgrid[:28, :28]
+    data = 0.2 * np.sin(x + y)
+    cat = Table({
+        "x": [2.2, 5.1, 6.1, 23.9], "y": [4.1, 5.4, 7.3, 25.9],
+        "amp": [61., 0., 22., 37.], "sky": np.zeros(4),
+        "converged": [False, False, True, False],
+        "amp_error": np.full(4, -1.), "dx": np.full(4, 2.),
+        "dy": np.full(4, 3.), "chisq": np.full(4, -2.), "npix": np.full(4, -3),
+    })
+    for star, truth in zip(cat, [85., 60., 22., 49.]):
+        data += psf(x, y, [truth, star["x"] + 0.17 * recenter, star["y"] - 0.13 * recenter])
+        data -= psf(x, y, [star["amp"], star["x"], star["y"]])
+    error = 0.8 + 0.1 * (x % 11)
+    native_image = CCDData(data.astype(dtype), error=error)
+    reference_image = CCDData(data.astype(dtype), error=error)
+    _ = native_image.sky, reference_image.sky
+    calls = []
+
+    def checked_kernel(*args):
+        result = kernel(*args)
+        calls.append(result is not None)
+        return result
+
+    monkeypatch.setattr(forced, kernel_name, checked_kernel)
+    actual, updated = forced.solve(psf, native_image, cat, fitradius=3.3, recenter=recenter)
+    assert calls == [True]
+    assert updated is native_image
+
+    monkeypatch.setattr(forced, kernel_name, None)
+    expected, _ = forced.solve(psf, reference_image, cat, fitradius=3.3, recenter=recenter)
+    tol = 1e-5 if dtype == np.float32 else 1e-11
+    for column in ("amp", "amp_error", "dx", "dy", "chisq", "npix"):
+        np.testing.assert_allclose(actual[column], expected[column], rtol=tol, atol=tol)
+        assert actual[column][2] == cat[column][2]
+    np.testing.assert_allclose(updated.data, reference_image.data, atol=tol)
+    if recenter:
+        assert np.any(np.abs(actual["dx"][~cat["converged"]]) > 0.05)
+        np.testing.assert_array_equal(actual["x"], cat["x"])
+        np.testing.assert_array_equal(actual["y"], cat["y"])
+
+
+def test_fixed_forced_zero_amplitude_reports_finite_uncertainty():
+    psf = models.PSFGaussian(npix=13)
+    data = np.full((18, 18), -2.)
+    image = CCDData(data, error=np.ones_like(data))
+    cat = Table({"amp": [0.], "x": [8.3], "y": [8.1]})
+    amp, amp_error, *_ = forced.solveone(psf, image, cat, recenter=False)
+    assert amp == 0
+    assert np.isfinite(amp_error) and amp_error > 0

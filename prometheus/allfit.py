@@ -25,10 +25,9 @@ import copy
 import logging
 import time
 import matplotlib
-import sep
 from astropy.stats import sigma_clipped_stats
 from . import leastsquares as lsq
-from . import groupfit,utils
+from . import groupfit, groupfit_cpp, utils
 from .ccddata import CCDData,BoundingBox
 from .groupstars import DAOGroup
 #from photutils.psf.groupstars import DAOGroup
@@ -52,6 +51,134 @@ def cutoutbbox(image,psf,cat):
     return BoundingBox(xlo,xhi,ylo,yhi)
     
     
+class _SequentialFitter(groupfit.GroupFitter):
+    """Allfit's star-by-star fitter, sharing pixel geometry and PSF assembly."""
+
+    def sweep_stars(self, bounds, maxiter, minpercdiff, reskyiter):
+        """Sweep over stars, applying each accepted model change immediately."""
+        order = np.argsort(-self.staramp, kind="stable")
+        fit_pixels = []
+        for x, y, footprint in zip(self.xlist0, self.ylist0, self.invindexlist):
+            pixels = np.searchsorted(self.ind1, np.ravel_multi_index((y, x), self.image.shape))
+            fit_pixels.append(np.intersect1d(pixels, footprint, assume_unique=True))
+        weights = 1.0 / self.errflatten**2
+        root_weights = np.sqrt(weights)
+        residual = self.imflatten - self.skyflatten - self.pars[-1]
+        for star in order:
+            pixels = self.invindexlist[star]
+            residual[pixels] -= self.psf(self.x[pixels], self.y[pixels], self.starpars[star])
+
+        self.niter = 0
+        for sweep in range(1, maxiter + 1):
+            self.niter = sweep
+            native = groupfit_cpp.sweep(self, order, fit_pixels, residual, weights, bounds)
+            if native is None:
+                largest_change = self._sweep_python(
+                    order, fit_pixels, residual, weights, root_weights, bounds,
+                )
+            else:
+                parameters, residual, largest_change = native
+                self.pars[:] = parameters
+
+            if not self.freezepars[-1]:
+                delta = np.clip(np.average(residual, weights=weights), -10.0, 10.0)
+                largest_change = max(largest_change, 100 * abs(delta) / max(abs(self.pars[-1]), 1))
+                self.pars[-1] += delta
+                residual -= delta
+
+            # Revisit every star on each sweep because neighbors change its residual.
+            if reskyiter > 0 and sweep % reskyiter == 0:
+                old_sky = self.skyflatten.copy()
+                self.sky()
+                sky_change = old_sky - self.skyflatten
+                residual += sky_change
+                sky_scale = max(np.median(np.abs(old_sky)), 1.0)
+                largest_change = max(largest_change, 100 * np.max(np.abs(sky_change)) / sky_scale)
+            if largest_change <= minpercdiff:
+                break
+
+    def _sweep_python(self, order, fit_pixels, residual, weights, root_weights, bounds):
+        """Reference sweep for unsupported PSFs or ill-conditioned local solves."""
+        largest_change = 0.0
+        for star in order:
+            columns = slice(3 * star, 3 * star + 3)
+            free = self.freepars[columns]
+            pixels = fit_pixels[star]
+            if not np.any(free) or pixels.size == 0:
+                continue
+
+            old = self.pars[columns].copy()
+            x, y = self.x[pixels], self.y[pixels]
+            if old[0] == 0:
+                # Evaluate the amplitude derivative at unit amplitude to avoid
+                # model / amplitude in PSF implementations. At zero amplitude
+                # the spatial derivatives are zero.
+                _, jac = self.psf.jac((x, y), 1.0, *old[1:], retmodel=True)
+                jac[:, 1:] = 0
+                model = self.psf(x, y, old)
+            else:
+                model, jac = self.psf.jac((x, y), *old, retmodel=True)
+            weight = weights[pixels]
+            root_weight = root_weights[pixels]
+            target = residual[pixels] + model
+            step = np.zeros(3)
+            step[free] = np.linalg.lstsq(
+                jac[:, free] * root_weight[:, None],
+                residual[pixels] * root_weight, rcond=None,
+            )[0]
+            step[~np.isfinite(step)] = 0
+            lower, upper = (bound[columns][free] for bound in bounds)
+            limits = np.array([max(abs(old[0]) * 0.25, 1), 0.2, 0.2])[free]
+
+            def trial(fraction):
+                pars = old.copy()
+                limited_step = np.clip(fraction * step[free], -limits, limits)
+                pars[free] = np.clip(old[free] + limited_step, lower, upper)
+                prediction = self.psf(x, y, pars)
+                return np.sum((target - prediction)**2 * weight), pars
+
+            start_cost = np.sum(residual[pixels]**2 * weight)
+            midpoint, endpoint = trial(0.5), trial(1.0)
+            alpha = dln.quadratic_bisector(
+                np.array([0.0, 0.5, 1.0]),
+                np.array([start_cost, midpoint[0], endpoint[0]]),
+            )
+            candidates = [(start_cost, old), midpoint, endpoint]
+            if np.isfinite(alpha) and 0 < alpha < 1:
+                candidates.append(trial(alpha))
+            _, best = min(candidates, key=lambda result: result[0])
+            if np.array_equal(best, old):
+                continue
+
+            footprint = self.invindexlist[star]
+            fx, fy = self.xlist[star], self.ylist[star]
+            residual[footprint] += self.psf(fx, fy, old) - self.psf(fx, fy, best)
+            self.pars[columns] = best
+            change = np.abs(best - old)
+            change[0] /= max(old[0], 0.0001)
+            largest_change = max(largest_change, 100 * change.max())
+        return largest_change
+
+def _fit_sequential(psf, image, cat, *, fitradius, recenter, maxiter,
+                    minpercdiff, reskyiter, skyfit, verbose):
+    local_cat = cat.copy()
+    x0 = image.bbox.xrange[0]
+    y0 = image.bbox.yrange[0]
+    local_cat['x'] -= x0
+    local_cat['y'] -= y0
+    fitter = _SequentialFitter(psf, image, local_cat, fitradius=fitradius)
+    fitter.freezepars[-1] = not skyfit
+    if not recenter:
+        fitter.freezepars[1::3] = True
+        fitter.freezepars[2::3] = True
+    bounds = fitter.mkbounds(fitter.pars, image.shape, xoff=2)
+    fitter.sweep_stars(bounds, maxiter, minpercdiff, reskyiter)
+    out, model = groupfit._fit_results(fitter, local_cat, full_residual=True, verbose=verbose)
+    out['x'] += x0
+    out['y'] += y0
+    return out, model, fitter.skyim + fitter.pars[-1]
+
+
 def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minpercdiff=0.5,
         reskyiter=2,nofreeze=False,skyfit=True,verbose=False):
     """
@@ -70,7 +197,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
        To pre-group the stars, add a "group_id" in the catalog.
     method : str, optional
        Method to use for solving the non-linear least squares problem: "cholesky",
-       "qr", "svd", and "curve_fit".  Default is "cholesky".
+       "qr", "svd", "sparse", "htcen", "curve_fit", or "sequential". Default is "qr".
+       "sequential" updates the shared residual after each star.
     fitradius : float, optional
        The fitting radius in pixels.  By default the PSF FWHM is used.
     recenter : boolean, optional
@@ -85,7 +213,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
     reskyiter : int, optional
        After how many iterations to re-calculate the sky background. Default is 2.
     nofreeze : boolean, optional
-       Do not freeze any parameters even if they have converged.  Default is False.
+       Do not freeze any parameters even if they have converged. Default is False.
+       The sequential solver always revisits all stars until the sweep converges.
     skyfit : boolean, optional
        Fit a constant sky offset with the stellar parameters.  Default is True.
     verbose : boolean, optional
@@ -116,8 +245,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
 
     # Check the method
     method = str(method).lower()    
-    if method not in ['cholesky','svd','qr','sparse','htcen','curve_fit']:
-        raise ValueError('Only cholesky, svd, qr, sparse, htcen or curve_fit methods currently supported')
+    if method not in ['cholesky','svd','qr','sparse','htcen','curve_fit','sequential']:
+        raise ValueError('Only cholesky, svd, qr, sparse, htcen, curve_fit or sequential methods currently supported')
         
     nstars = np.array(cat).size
     ny,nx = image.data.shape
@@ -174,7 +303,7 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
             print('-- Group '+str(grp)+'/'+str(len(groups))+' : '+str(nind)+' star(s) --')
         
         # Single Star
-        if nind==1:
+        if nind==1 and method != 'sequential':
             inpcat = [inpcat['amp'][0],inpcat['x'][0],inpcat['y'][0]]
             out,model = psf.fit(resid,inpcat,niter=3,verbose=verbose,retfullmodel=True,recenter=recenter)
             model.data -= out['sky']   # remove sky
@@ -184,10 +313,17 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
         # Group
         else:
             bbox = cutoutbbox(image,psf,inpcat)
-            out,model,sky = groupfit.fit(psf,resid[bbox.slices],inpcat,method=method,fitradius=fitradius,
-                                         recenter=recenter,maxiter=maxiter,minpercdiff=minpercdiff,
-                                         reskyiter=reskyiter,nofreeze=nofreeze,verbose=verbose,
-                                         skyfit=skyfit,absolute=True)
+            if method == 'sequential':
+                out, model, sky = _fit_sequential(
+                    psf, resid[bbox.slices], inpcat, fitradius=fitradius, recenter=recenter,
+                    maxiter=maxiter, minpercdiff=minpercdiff, reskyiter=reskyiter,
+                    skyfit=skyfit, verbose=verbose,
+                )
+            else:
+                out,model,sky = groupfit.fit(psf,resid[bbox.slices],inpcat,method=method,fitradius=fitradius,
+                                             recenter=recenter,maxiter=maxiter,minpercdiff=minpercdiff,
+                                             reskyiter=reskyiter,nofreeze=nofreeze,verbose=verbose,
+                                             skyfit=skyfit,absolute=True)
             outmodel.data[model.bbox.slices] += model.data
             outsky.data[model.bbox.slices] = sky
             

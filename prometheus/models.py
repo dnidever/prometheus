@@ -4595,4 +4595,66 @@ class PSFEmpirical(PSFBase):
 read = PSFBase.read    
     
 # List of models
-_models = {'gaussian':PSFGaussian,'moffat':PSFMoffat,'penny':PSFPenny,'gausspow':PSFGausspow,'empirical':PSFEmpirical}
+_models = {'gaussian':PSFGaussian,'moffat':PSFMoffat,'penny':PSFPenny,
+           'gausspow':PSFGausspow,'sersic':Sersic,'empirical':PSFEmpirical}
+
+
+# Prefer the native analytic kernels when the optional extension is present.
+# The Python implementations above remain the reference/fallback and retain
+# the high-level fitting, FITS, and empirical-spline machinery.
+try:
+    from . import models_cpp as _native_models
+except ImportError:
+    _native_models = None
+
+native_available = bool(
+    _native_models is not None and _native_models.available()
+)
+
+if native_available:
+    gaussian2d = _native_models.gaussian2d
+    gaussian2d_flux = _native_models.gaussian2d_flux
+    gaussian2d_fwhm = _native_models.gaussian2d_fwhm
+    gaussian2d_sigtheta2abc = _native_models.gaussian2d_sigtheta2abc
+    gaussian2d_abc2sigtheta = _native_models.gaussian2d_abc2sigtheta
+
+    moffat2d = _native_models.moffat2d
+    moffat2d_flux = _native_models.moffat2d_flux
+    moffat2d_fwhm = _native_models.moffat2d_fwhm
+
+    penny2d = _native_models.penny2d
+    penny2d_flux = _native_models.penny2d_flux
+    penny2d_fwhm = _native_models.penny2d_fwhm
+
+    gausspow2d = _native_models.gausspow2d
+    gausspow2d_flux = _native_models.gausspow2d_flux
+    gausspow2d_fwhm = _native_models.gausspow2d_fwhm
+
+    sersic2d = _native_models.sersic2d
+    sersic2d_flux = _native_models.sersic2d_flux
+    sersic2d_fwhm = _native_models.sersic2d_fwhm
+
+    def gaussian2d_integrate(x, y, pars, deriv=False, nderiv=None, osamp=4):
+        return _native_models.gaussian2d(
+            x, y, pars, deriv=deriv, nderiv=nderiv, osamp=osamp
+        )
+
+    def moffat2d_integrate(x, y, pars, deriv=False, nderiv=None, osamp=4):
+        return _native_models.moffat2d(
+            x, y, pars, deriv=deriv, nderiv=nderiv, osamp=osamp
+        )
+
+    def penny2d_integrate(x, y, pars, deriv=False, nderiv=None, osamp=4):
+        return _native_models.penny2d(
+            x, y, pars, deriv=deriv, nderiv=nderiv, osamp=osamp
+        )
+
+    def gausspow2d_integrate(x, y, pars, deriv=False, nderiv=None, osamp=4):
+        return _native_models.gausspow2d(
+            x, y, pars, deriv=deriv, nderiv=nderiv, osamp=osamp
+        )
+
+    def sersic2d_integrate(x, y, pars, deriv=False, nderiv=None, osamp=4):
+        return _native_models.sersic2d(
+            x, y, pars, deriv=deriv, nderiv=nderiv, osamp=osamp
+        )

@@ -289,25 +289,46 @@ def jac_solve(jac,resid,method=None,weight=None):
     
     return dbeta
 
-def qr_jac_solve(jac,resid,weight=None):
-    """ Solve part of a non-linear least squares equation using QR decomposition
-        using the Jacobian."""
-    # jac: Jacobian matrix, first derivatives, [Npix, Npars]
-    # resid: residuals [Npix]
-    # weight: weights, ~1/error**2 [Npix]
-    
-    # QR decomposition
-    if weight is None:
-        q,r = np.linalg.qr(jac)
-        rinv = inverse(r)
-        dbeta = rinv @ (q.T @ resid)
-    # Weights input, multiply resid and jac by weights        
-    else:
-        q,r = np.linalg.qr( jac * weight.reshape(-1,1) )
-        rinv = inverse(r)
-        dbeta = rinv @ (q.T @ (resid*weight))
-        
-    return dbeta
+def qr_jac_solve(jac, resid, weight=None):
+    """Solve a Jacobian least-squares step by QR decomposition."""
+    # Preserve the existing row scaling for both the Jacobian and residual.
+    weighted_jac = jac
+    weighted_resid = resid
+    if weight is not None:
+        weighted_jac = jac * weight.reshape(-1, 1)
+        weighted_resid = resid * weight
+
+    if (type(weighted_jac) is np.ndarray and weighted_jac.ndim == 2
+            and type(weighted_resid) is np.ndarray and weighted_resid.ndim == 1
+            and weighted_jac.shape[0] == weighted_resid.size
+            and weighted_jac.shape[0] >= weighted_jac.shape[1] > 0
+            and weighted_jac.dtype == weighted_resid.dtype == np.float64
+            and np.all(np.isfinite(weighted_jac)) and np.all(np.isfinite(weighted_resid))):
+        rows, columns = weighted_jac.shape
+        # DGELS applies the Householder reflectors to the residual and solves
+        # the triangular system without forming Q or inverting R.
+        gels, workspace = scipy.linalg.lapack.get_lapack_funcs(
+            ("gels", "gels_lwork"), (weighted_jac,)
+        )
+        work_size, info = workspace(rows, columns, 1)
+        if info == 0:
+            # LAPACK overwrites its inputs. Keep the caller's arrays and the
+            # weighted data intact for the fallback.
+            factors, solution, info = gels(
+                np.array(weighted_jac, order="F", copy=True),
+                weighted_resid[:, None].copy(),
+                lwork=int(work_size), overwrite_a=True, overwrite_b=True,
+            )
+            if info == 0:
+                diagonal = np.abs(factors.diagonal())
+                tolerance = np.finfo(np.float64).eps * rows * diagonal.max()
+                if diagonal.min() > tolerance and np.all(np.isfinite(solution[:columns])):
+                    return solution[:columns, 0].copy()
+
+    # Keep the legacy treatment of degenerate (including zero) columns.
+    q, r = np.linalg.qr(weighted_jac)
+    return inverse(r) @ (q.T @ weighted_resid)
+
 
 def svd_jac_solve(jac,resid,weight=None):
     """ Solve part of a non-linear least squares equation using Single Value

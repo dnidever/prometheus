@@ -25,7 +25,7 @@ import time
 import matplotlib
 from .ccddata import BoundingBox,CCDData
 from matplotlib.patches import Ellipse
-import sep
+from .sky import _require_sep
 
 def circaperphot(im,positions,rap=[5.0],rbin=None,rbout=None):
     """
@@ -122,9 +122,93 @@ def circaperphot(im,positions,rap=[5.0],rbin=None,rbout=None):
     
 
 
-def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0):
+try:
+    from ._models_cpp import measure_apertures
+except ImportError:
+    measure_apertures = None
+
+
+def native_aperphot(image, objects, aper=(3.0,), gain=None, mag_zeropoint=25.0,
+                    *, subpixels=5, background=None, robust=False, robust_core=1.5,
+                    annulus_width=1.0, sectors=8, rejection_sigma=3.5):
+    """Measure circular apertures and a Kron-style adaptive aperture in C++.
+
+    Areas use subpixel overlap. The uncertainty uses the image error map and
+    treats pixels as independent. Supply a gain only if that map excludes
+    source Poisson variance. The native flags are edge=1, masked=2 and empty=4.
+    The adaptive aperture uses catalog a/b/theta when present and otherwise
+    uses a 1.75-pixel circular aperture.
+
+    With robust=True, also sum the core normally and estimate each outer
+    annulus from median sector surface brightness times its full area.
+    robust_core and annulus_width are in equivalent circular pixels.
+    The latter is a maximum width; equal-width rings fill the outer aperture.
+    Sectors need at least half their area to participate, and a strict
+    majority must remain after one-sided rejection. Robust outputs include
+    flux_robust_*, area_robust_* (retained area), and flag_robust_*.
+    Extra flag bits are 8 (bright sector rejected) and 16 (insufficient
+    sector coverage, robust flux is NaN). The ordinary flux error does not
+    describe the robust estimator.
     """
-    Aperture photometry using sep.
+    if measure_apertures is None:
+        raise ImportError("Build the Prometheus C++ extension for native aperture photometry")
+    if not isinstance(image, CCDData):
+        raise ValueError("Image must be a CCDData object")
+    if gain is not None and (not np.isfinite(gain) or gain <= 0):
+        raise ValueError("Gain must be positive and finite")
+    if robust and (not isinstance(sectors, (int, np.integer)) or not 4 <= sectors <= 64):
+        raise ValueError("Robust aperture photometry requires 4 to 64 sectors")
+    if background is None:
+        background = image.sky
+    mask = np.empty(0, dtype=bool) if image.mask is None else image.mask
+    defaults = np.zeros(len(objects))
+    coords = np.column_stack((
+        objects["x"], objects["y"],
+        *(objects[name] if name in objects.colnames else defaults for name in ("a", "b", "theta")),
+    ))
+    out = objects.copy()
+    data, background, error = (
+        np.ascontiguousarray(array, dtype=np.float64)
+        for array in (image.data, background, image.error)
+    )
+
+    def measure(radius, adaptive):
+        return measure_apertures(
+            data, background, error, mask, coords, radius, subpixels,
+            0.0 if gain is None else gain, adaptive, sectors if robust else 0,
+            robust_core, annulus_width, rejection_sigma,
+        )
+
+    def save(values, suffix):
+        flux, error, area, flag = values[:, :4].T
+        out["flux_" + suffix] = flux
+        out["fluxerr_" + suffix] = error
+        out["area_" + suffix] = area
+        out["flag_" + suffix] = flag.astype(int)
+        if robust:
+            robust_flux, robust_area, robust_flags = values[:, 5:].T
+            out["flux_robust_" + suffix] = robust_flux
+            out["area_robust_" + suffix] = robust_area
+            out["flag_robust_" + suffix] = robust_flags.astype(int)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            out["mag_" + suffix] = np.where(flux > 0, mag_zeropoint - 2.5 * np.log10(flux), np.nan)
+            out["magerr_" + suffix] = np.where(flux > 0, (2.5 / np.log(10)) * error / flux, np.nan)
+
+    for i, radius in enumerate(np.atleast_1d(aper), start=1):
+        save(measure(radius, False), f"aper{i}")
+    auto = measure(1.75, True)
+    save(auto, "auto")
+    out["kronrad"] = auto[:, 4]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out["snr"] = out["flux_auto"] / out["fluxerr_auto"]
+    return out
+
+
+def aperphot(image, objects, aper=(3,), gain=None, mag_zeropoint=25.0, *,
+             method=None, robust=False, robust_core=1.5, annulus_width=1.0,
+             sectors=8, rejection_sigma=3.5):
+    """
+    Aperture photometry using SEP or the native backend.
 
     Parameters
     ----------
@@ -138,6 +222,11 @@ def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0):
        The gain.  Default is 1.
     mag_zeropoint : float
        The magnitude zero-point to use. Default is 25.
+    method : {"sep", "native"}, optional
+       Aperture backend. Default is "native".
+    robust : bool, optional
+       Append contamination-aware fluxes based on sector medians.
+       See native_aperphot for annulus controls and flags.
 
     Returns
     -------
@@ -152,8 +241,23 @@ def aperphot(image,objects,aper=[3],gain=None,mag_zeropoint=25.0):
 
     """
 
+    if method is None:
+        method = "native"
+    if method == "native":
+        return native_aperphot(
+            image, objects, aper, gain, mag_zeropoint, robust=robust,
+            robust_core=robust_core, annulus_width=annulus_width,
+            sectors=sectors, rejection_sigma=rejection_sigma,
+        )
+    if robust:
+        raise ValueError("Robust aperture photometry requires the native backend")
+    if method != "sep":
+        raise ValueError("Aperture photometry supports sep and native methods")
+
     if isinstance(image,CCDData) is False:
         raise ValueError("Image must be a CCDData object")
+
+    sep = _require_sep()
 
     # Get C-continuous data
     data,error,mask,sky = image.ccont
@@ -636,7 +740,7 @@ def apercorr(psf,image,objects,psfobj,verbose=False):
     """
 
     # Get model of all stars except the PSF stars
-    ind1,ind2 = dln.match(objects['id'],psfobj['id'])
+    _, ind1, ind2 = np.intersect1d(objects['id'], psfobj['id'], return_indices=True)
     left = np.delete(np.arange(len(objects)),ind1)
     neiobj = objects[left]
     neimodel = image.copy()
@@ -712,7 +816,7 @@ def apercorr(psf,image,objects,psfobj,verbose=False):
     
     # Calculate median offset between total and PSF magnitude
     # psf - total
-    ind1,ind2 = dln.match(objects['id'],psfobj['id'])
+    _, ind1, ind2 = np.intersect1d(objects['id'], psfobj['id'], return_indices=True)
     diffmag = objects['psfmag'][ind1] - totmag[ind2]
     apcor = np.median(diffmag)   # positive value
     
