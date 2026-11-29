@@ -71,3 +71,33 @@ def test_native_catalog_feeds_aperture_photometry():
     assert len(output) == 1
     assert output["flux_auto"][0] > 500
     assert np.isfinite(output["magerr_auto"][0])
+
+
+def test_native_deblend_splits_touching_stars_and_preserves_pixels():
+    y, x = np.mgrid[:44, :55]
+    data = (70*np.exp(-((x-23.2)**2 + (y-21.1)**2)/(2*1.35**2)) +
+            56*np.exp(-((x-28.5)**2 + (y-21.4)**2)/(2*1.35**2)))
+    image = CCDData(data, error=np.ones_like(data), sky=np.zeros_like(data))
+    options = dict(nsigma=2, fwhm=None, segmentation_map=True, background=image.sky)
+    single, combined = detection.nativedetect(image, **options)
+    split, labels = detection.nativedetect(image, deblend=True, **options)
+    assert len(single) == 1
+    assert len(split) == 2
+    assert np.all(np.asarray(split["flags"]) & 1)
+    np.testing.assert_allclose(np.sort(split["x"]), [23.2, 28.5], atol=0.7)
+    np.testing.assert_array_equal(combined > 0, labels > 0)
+    np.testing.assert_allclose(np.sum(split["flux"]), single["flux"][0])
+    for object_id, count in zip(split["id"], split["npix"]):
+        assert np.count_nonzero(labels == object_id) == count
+
+
+def test_native_deblend_merges_low_prominence_peak():
+    data = np.zeros((15, 21))
+    data[6:9, 4:17] = 9
+    data[7, 6] = 12
+    data[7, 14] = 10
+    image = CCDData(data, error=np.ones_like(data), sky=np.zeros_like(data))
+    catalog = detection.detect(image, method="native", native_deblend=True,
+                               deblend_sigma=2, fwhm=None)
+    assert len(catalog) == 1
+    assert catalog["flags"][0] == 0

@@ -30,7 +30,7 @@ except ImportError:
 def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
-        timestamp=False,verbose=False,*,psfrobust=False):
+        timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False):
     """
     Run PSF photometry on an image.
 
@@ -45,6 +45,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
       Detection method. The options are "sep", "native", "dao" and "iraf".
       "native" also selects native background and aperture measurements for
       the detection images. Default is "sep".
+    native_deblend : bool, optional
+       Split touching sources when using the native detector. Default is False.
     iterdet : boolean, optional
       Number of iterations to use for detection.  Default is iterdet=0, meaning
        detection is only performed once.
@@ -142,7 +144,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
             residim._skyfunc = nativesky
             residim._sky = None
         objects = detection.detect(residim,method=detmethod,
-                                   nsigma=ndetsigma,verbose=verbose)
+                                   nsigma=ndetsigma,verbose=verbose,native_deblend=native_deblend)
         if native_detection and len(objects) == 0:
             if niter == 0:
                 return None, None, None, None

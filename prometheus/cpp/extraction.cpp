@@ -199,13 +199,103 @@ void filter_image(const std::vector<float>& values, const std::vector<std::uint8
     }
 }
 
+struct Basin {
+    Index peak;
+    Index parent;
+    double flux = 0;
+    std::size_t area = 0;
+};
+
+std::vector<std::vector<Index>> split_component(
+    std::vector<Index>& pixels, std::vector<Index>& membership,
+    const std::vector<float>& filtered, const float* error, Index nx, Index ny,
+    Index minarea, double prominence, double contrast) {
+    std::sort(pixels.begin(), pixels.end(), [&](Index a, Index b) {
+        return filtered[a] == filtered[b] ? a < b : filtered[a] > filtered[b];
+    });
+    std::vector<Basin> basins;
+    const auto root = [&](Index a) {
+        while (basins[a].parent != a) {
+            basins[a].parent = basins[basins[a].parent].parent;
+            a = basins[a].parent;
+        }
+        return a;
+    };
+    for (Index p : pixels) {
+        std::array<Index, 8> neighbors{};
+        int count = 0;
+        const Index x = p % nx, y = p / nx;
+        Index strongest = -1;
+        for (Index yy = std::max<Index>(0, y - 1); yy <= std::min(ny - 1, y + 1); ++yy) {
+            for (Index xx = std::max<Index>(0, x - 1); xx <= std::min(nx - 1, x + 1); ++xx) {
+                const Index q = yy * nx + xx;
+                if (membership[q] >= 0) {
+                    const Index neighbor = root(membership[q]);
+                    neighbors[count++] = neighbor;
+                    // Basin IDs follow peak height, with stable pixel-order ties.
+                    if (strongest < 0 || neighbor < strongest) {
+                        strongest = neighbor;
+                    }
+                }
+            }
+        }
+        if (strongest < 0) {
+            strongest = basins.size();
+            basins.push_back({p, strongest});
+        } else {
+            for (int i = 0; i < count; ++i) {
+                const Index other = root(neighbors[i]);
+                if (other != strongest) {
+                    const Index peak = basins[other].peak;
+                    if (filtered[peak] - filtered[p] < prominence * error[peak]) {
+                        basins[other].parent = strongest;
+                    }
+                }
+            }
+        }
+        membership[p] = strongest;
+    }
+    double total = 0;
+    for (Index p : pixels) {
+        auto& basin = basins[root(membership[p])];
+        basin.flux += filtered[p];
+        ++basin.area;
+        total += filtered[p];
+    }
+    const auto qualified = [&](Index i) {
+        return basins[i].area >= static_cast<std::size_t>(minarea) &&
+               basins[i].flux >= contrast * total;
+    };
+    Index primary = 0;
+    for (Index i = 0; i < static_cast<Index>(basins.size()); ++i) {
+        if (basins[i].parent == i && qualified(i)) {
+            primary = i;
+            break;
+        }
+    }
+    for (Index i = 0; i < static_cast<Index>(basins.size()); ++i) {
+        if (i != primary && basins[i].parent == i && !qualified(i)) {
+            basins[i].parent = primary;
+        }
+    }
+    std::vector<std::vector<Index>> groups(basins.size());
+    for (Index p : pixels) {
+        groups[root(membership[p])].push_back(p);
+        membership[p] = -1;
+    }
+    groups.erase(std::remove_if(groups.begin(), groups.end(),
+                               [](const auto& group) { return group.empty(); }), groups.end());
+    return groups;
+}
+
 using Source = std::array<double, 18>;
 
 py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage& error,
                  const Mask& mask, const FloatImage& kernel, double nsigma, Index minarea,
-                 bool segmentation) {
+                 bool segmentation, bool deblend, double prominence, double contrast) {
     if (data.ndim() != 2 || data.size() == 0 || !std::isfinite(nsigma) ||
-        nsigma <= 0 || minarea < 1 || (kernel.ndim() != 1 && kernel.ndim() != 2) ||
+        nsigma <= 0 || minarea < 1 || !std::isfinite(prominence) || prominence <= 0 ||
+        !std::isfinite(contrast) || contrast < 0 || contrast > 1 || (kernel.ndim() != 1 && kernel.ndim() != 2) ||
         kernel.size() == 0 || kernel.shape(0) % 2 == 0 ||
         (kernel.ndim() == 2 && kernel.shape(1) % 2 == 0)) {
         throw py::value_error("Invalid source detection arguments");
@@ -243,31 +333,11 @@ py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage
         }
 
         std::vector<Index> component;
-        for (Index start = 0; start < size; ++start) {
-            if (!selected[start]) {
-                continue;
-            }
-            component.clear();
-            component.push_back(start);
-            selected[start] = 0;
-            for (std::size_t i = 0; i < component.size(); ++i) {
-                const Index p = component[i], x = p % nx, y = p / nx;
-                for (Index yy = std::max<Index>(0, y - 1); yy <= std::min(ny - 1, y + 1); ++yy) {
-                    for (Index xx = std::max<Index>(0, x - 1); xx <= std::min(nx - 1, x + 1); ++xx) {
-                        const Index q = yy * nx + xx;
-                        if (selected[q]) {
-                            selected[q] = 0;
-                            component.push_back(q);
-                        }
-                    }
-                }
-            }
-            if (component.size() < static_cast<std::size_t>(minarea)) {
-                continue;
-            }
+        std::vector<Index> membership(deblend ? size : 0, -1);
+        const auto measure = [&](const std::vector<Index>& region, bool split) {
             double sum = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, flux = 0, cflux = 0;
-            Index xmin = nx, xmax = 0, ymin = ny, ymax = 0, peak = start;
-            for (Index p : component) {
+            Index xmin = nx, xmax = 0, ymin = ny, ymax = 0, peak = region.front();
+            for (Index p : region) {
                 const Index x = p % nx, y = p / nx;
                 const double w = filtered[p];
                 sum += w;
@@ -295,12 +365,44 @@ py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage
             const double a = std::sqrt(std::max((xx + yy + delta) / 2, 1.0 / 12));
             const double b = std::sqrt(std::max((xx + yy - delta) / 2, 1.0 / 12));
             const double theta = 0.5 * std::atan2(2 * xy, xx - yy);
-            const double flags = (xmin == 0 || xmax == nx - 1 || ymin == 0 || ymax == ny - 1) ? 8 : 0;
-            sources.push_back({x, y, a, b, theta, flux, cflux, static_cast<double>(component.size()),
+            const int flags = ((xmin == 0 || xmax == nx - 1 || ymin == 0 || ymax == ny - 1) ? 8 : 0) | (split ? 1 : 0);
+            sources.push_back({x, y, a, b, theta, flux, cflux, static_cast<double>(region.size()),
                                static_cast<double>(xmin), static_cast<double>(xmax),
-                               static_cast<double>(ymin), static_cast<double>(ymax), flags,
+                               static_cast<double>(ymin), static_cast<double>(ymax), static_cast<double>(flags),
                                values[peak], static_cast<double>(peak % nx), static_cast<double>(peak / nx),
                                nsigma * sigma[peak], std::sqrt(a*b) * 2.35});
+        };
+        for (Index start = 0; start < size; ++start) {
+            if (!selected[start]) {
+                continue;
+            }
+            component.clear();
+            component.push_back(start);
+            selected[start] = 0;
+            for (std::size_t i = 0; i < component.size(); ++i) {
+                const Index p = component[i], x = p % nx, y = p / nx;
+                for (Index yy = std::max<Index>(0, y - 1); yy <= std::min(ny - 1, y + 1); ++yy) {
+                    for (Index xx = std::max<Index>(0, x - 1); xx <= std::min(nx - 1, x + 1); ++xx) {
+                        const Index q = yy * nx + xx;
+                        if (selected[q]) {
+                            selected[q] = 0;
+                            component.push_back(q);
+                        }
+                    }
+                }
+            }
+            if (component.size() < static_cast<std::size_t>(minarea)) {
+                continue;
+            }
+            if (deblend && component.size() / 2 >= static_cast<std::size_t>(minarea)) {
+                const auto groups = split_component(component, membership, filtered, sigma,
+                                                    nx, ny, minarea, prominence, contrast);
+                for (const auto& region : groups) {
+                    measure(region, groups.size() > 1);
+                }
+            } else {
+                measure(component, false);
+            }
         }
     }
     py::array_t<double> catalog({static_cast<Index>(sources.size()), Index{18}});
@@ -715,11 +817,85 @@ MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray&
     return result;
 }
 
+py::tuple collapse_psf_stack(const MeasurementArray& cube, bool median_only) {
+    if (cube.ndim() != 3 || cube.shape(2) == 0) {
+        throw py::value_error("A PSF stack must have at least one stellar stamp");
+    }
+    const Index ny = cube.shape(0), nx = cube.shape(1), nstars = cube.shape(2);
+    MeasurementArray stack({ny, nx}), rms(nstars);
+    py::array_t<Index> rejected(nstars);
+    auto* out = stack.mutable_data();
+    auto* scatter = rms.mutable_data();
+    auto* outliers = rejected.mutable_data();
+    const auto* pixels = cube.data();
+    {
+        py::gil_scoped_release release;
+        std::vector<double> values, deviations;
+        std::vector<Index> kept(nstars, 0);
+        values.reserve(nstars);
+        deviations.reserve(nstars);
+        std::fill_n(scatter, nstars, 0.0);
+        std::fill_n(outliers, nstars, Index{0});
+        for (Index p = 0; p < nx * ny; ++p) {
+            const double* row = pixels + p * nstars;
+            values.clear();
+            for (Index i = 0; i < nstars; ++i) {
+                if (std::isfinite(row[i])) {
+                    values.push_back(row[i]);
+                }
+            }
+            if (values.empty()) {
+                out[p] = median_only ? std::numeric_limits<double>::quiet_NaN() : 0.0;
+                continue;
+            }
+            const double center = median(values);
+            if (median_only) {
+                out[p] = center;
+                continue;
+            }
+            deviations.clear();
+            for (double v : values) {
+                deviations.push_back(std::abs(v - center));
+            }
+            const double limit = 3.0 * 1.482602218505602 * median(deviations);
+            double sum = 0;
+            Index count = 0;
+            for (Index i = 0; i < nstars; ++i) {
+                if (std::isfinite(row[i])) {
+                    if (std::abs(row[i] - center) <= limit) {
+                        sum += row[i];
+                        ++count;
+                        ++kept[i];
+                    } else {
+                        ++outliers[i];
+                    }
+                }
+            }
+            out[p] = count ? sum / count : center;
+            for (Index i = 0; i < nstars; ++i) {
+                if (std::isfinite(row[i])) {
+                    const double difference = row[i] - out[p];
+                    scatter[i] += difference * difference;
+                }
+            }
+        }
+        for (Index i = 0; i < nstars; ++i) {
+            scatter[i] = kept[i] ? std::sqrt(scatter[i] / kept[i])
+                                 : std::numeric_limits<double>::infinity();
+        }
+    }
+    return py::make_tuple(std::move(stack), std::move(rejected), std::move(rms));
+}
+
 }  // namespace
 
 void bind_extraction(py::module_& module) {
     module.def("estimate_background", &background);
-    module.def("detect_sources", &detect);
+    module.def("collapse_psf_stack", &collapse_psf_stack);
+    module.def("detect_sources", &detect, py::arg("data"), py::arg("sky"), py::arg("error"),
+               py::arg("mask"), py::arg("kernel"), py::arg("nsigma"), py::arg("minarea"),
+               py::arg("segmentation"), py::arg("deblend") = false,
+               py::arg("prominence") = 2.0, py::arg("contrast") = 0.005);
     module.def("measure_morphology", &morphology);
     module.def("measure_apertures", &apertures,
                py::arg("data"), py::arg("sky"), py::arg("errors"), py::arg("mask"),

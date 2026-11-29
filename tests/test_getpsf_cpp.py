@@ -118,3 +118,34 @@ def test_compact_alignment_matches_full_stamps():
     full = getpsf.starcube(stars, image, npix=31, mask_aware=True)
     crop = getpsf.starcube(stars, image, npix=31, mask_aware=True, aligned_radius=5)
     np.testing.assert_array_equal(crop, full[10:21, 10:21])
+
+
+def test_native_empirical_stack_handles_masks_and_zero_mad(monkeypatch):
+    cube = np.ones((7, 7, 6))
+    cube[3, 3, :] = [2., 2., 2., 2., 900., np.nan]
+    cube[3, 4, :] = np.nan
+    cube[3, 2, :] = -2.5
+    native, rejected, rms = getpsf.mkempirical(cube, lookup=True)
+    assert native[3, 3] == 2
+    assert native[3, 2] == -2.5
+    assert native[3, 4] == 0
+    assert native[0, 0] == 0
+    np.testing.assert_array_equal(rejected, [0, 0, 0, 0, 1, 0])
+    assert rms[4] > rms[0]
+
+    monkeypatch.setattr(getpsf, "collapse_psf_stack", None)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        with pytest.warns(RuntimeWarning, match="All-NaN slice"):
+            reference, ref_rejected, ref_rms = getpsf.mkempirical(cube, lookup=True)
+    np.testing.assert_allclose(native, reference)
+    np.testing.assert_array_equal(rejected, ref_rejected)
+    np.testing.assert_allclose(rms, ref_rms)
+
+
+def test_native_median_stack_preserves_missing_pixels():
+    cube = np.ones((3, 4, 5))
+    cube[1, 1, :] = [1., 3., 7., np.nan, np.nan]
+    cube[2, 2, :] = np.nan
+    stack, _, _ = getpsf.collapse_psf_stack(cube, True)
+    assert stack[1, 1] == 3
+    assert np.isnan(stack[2, 2])

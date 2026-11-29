@@ -43,11 +43,15 @@ except ImportError:
 
 
 def nativedetect(image, nsigma=1.5, fwhm=3.0, minarea=3, kernel=None,
-                 maskthresh=0.0, segmentation_map=False, background=None):
+                 maskthresh=0.0, segmentation_map=False, background=None,
+                 *, deblend=False, deblend_sigma=2.0, deblend_cont=0.005):
     """Detect connected sources with a native threshold and optional smoothing.
 
     Thresholds are in units of the local pixel error. A component must have
-    at least minarea connected pixels. Touching sources form one component.
+    at least minarea connected pixels. Set deblend=True to split components
+    at significant peaks. deblend_sigma sets the peak-to-saddle contrast in
+    local error units and deblend_cont sets the minimum component flux fraction.
+    Split objects carry flag bit 1.
     Use fwhm=None to disable Gaussian smoothing or supply a nonnegative
     kernel. If background is omitted, estimate it with the native mesh.
     """
@@ -71,6 +75,7 @@ def nativedetect(image, nsigma=1.5, fwhm=3.0, minarea=3, kernel=None,
         raise ValueError("The detection kernel must have finite nonnegative weights and positive sum")
     catalog, labels = detect_sources(
         image.data, background, image.error, mask, kernel, nsigma, minarea, segmentation_map,
+        deblend, deblend_sigma, deblend_cont,
     )
     names = ("x", "y", "a", "b", "theta", "flux", "cflux", "npix",
              "xmin", "xmax", "ymin", "ymax", "flags", "peak", "xpeak",
@@ -328,7 +333,7 @@ def peaks(image,nsigma=1.5,thresh=None):
     
 def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
            deblend_cont=0.000015,kernel=None,maskthresh=0.0,verbose=False,
-           segmentation_map=False):
+           segmentation_map=False, *, native_deblend=False, deblend_sigma=2.0):
     """
     Detection algorithm
 
@@ -347,7 +352,7 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
     deblend_nthresh : int, optional
        Number of deblending thresholds (sep only).  Default is 32.
     deblend_cont : float, optional
-       Minimum contrast ratio used for object deblending (sep only).
+       Minimum contrast ratio used for object deblending (SEP and native).
          Default is 0.000015.  To entirely disable deblending, set to 1.0.
     kernel : numpy array, optional
         Filter kernel used for on-the-fly filtering (used to
@@ -356,6 +361,11 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
        Threshold for a pixel to be masked (sep only). Default is 0.0.
     verbose : boolean, optional
        Verbose output to the screen.
+
+    native_deblend : bool, optional
+       Split touching components in the native detector. Default is False.
+    deblend_sigma : float, optional
+       Peak-to-saddle contrast in local error units for native deblending.
 
     Returns
     -------
@@ -390,7 +400,8 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
     elif method == 'native':
         return nativedetect(image, nsigma=nsigma, fwhm=fwhm, minarea=minarea,
                             kernel=kernel, maskthresh=maskthresh,
-                            segmentation_map=segmentation_map)
+                            segmentation_map=segmentation_map, deblend=native_deblend,
+                            deblend_sigma=deblend_sigma, deblend_cont=deblend_cont)
 
 
     # DAOFinder

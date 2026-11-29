@@ -39,6 +39,12 @@ except ImportError:
     profile_psf_stars = None
 
 
+try:
+    from ._models_cpp import collapse_psf_stack
+except ImportError:
+    collapse_psf_stack = None
+
+
 def _native_psf_type(psf):
     if profile_psf_stars is None or psf.haslookup:
         return None
@@ -182,29 +188,33 @@ def mkempirical(cube,order=0,coords=None,shape=None,rect=False,lookup=False):
     npix = ny
     nhpix = ny//2
     
-    # Do outlier rejection in each pixel
-    med = np.nanmedian(cube,axis=2)
-    bad = ~np.isfinite(med)
-    if np.sum(bad)>0:
-        med[bad] = np.nanmedian(med)
-    sig = dln.mad(cube,axis=2)
-    bad = ~np.isfinite(sig)
-    if np.sum(bad)>0:
-        sig[bad] = np.nanmedian(sig)        
-    # Mask outlier points
-    outliers = ((np.abs(cube-med.reshape((med.shape)+(-1,)))>3*sig.reshape((med.shape)+(-1,)))
-                & np.isfinite(cube))
-    nbadstar = np.sum(outliers,axis=(0,1))
-    goodmask = ((np.abs(cube-med.reshape((med.shape)+(-1,)))<3*sig.reshape((med.shape)+(-1,)))
-                & np.isfinite(cube))    
-    # Now take the mean of the unmasked pixels
-    macube = np.ma.array(cube,mask=~goodmask)
-    medim = macube.mean(axis=2)
-    medim = medim.data
+    if order == 0 and collapse_psf_stack is not None and nstar:
+        medim, nbadstar, rms = collapse_psf_stack(cube, False)
+    else:
+        # Do outlier rejection in each pixel
+        med = np.nanmedian(cube,axis=2)
+        bad = ~np.isfinite(med)
+        if np.sum(bad)>0:
+            med[bad] = np.nanmedian(med)
+        sig = dln.mad(cube,axis=2)
+        bad = ~np.isfinite(sig)
+        if np.sum(bad)>0:
+            sig[bad] = np.nanmedian(sig)
+        # Mask outlier points
+        outliers = ((np.abs(cube-med.reshape((med.shape)+(-1,)))>3*sig.reshape((med.shape)+(-1,)))
+                    & np.isfinite(cube))
+        nbadstar = np.sum(outliers,axis=(0,1))
+        difference = np.abs(cube - med[:, :, None])
+        limit = 3 * sig[:, :, None]
+        goodmask = (difference <= limit if order == 0 else difference < limit) & np.isfinite(cube)
+        # Now take the mean of the unmasked pixels
+        macube = np.ma.array(cube,mask=~goodmask)
+        medim = macube.mean(axis=2)
+        medim = medim.data
     
-    # Check how well each star fits the median
-    goodpix = macube.count(axis=(0,1))
-    rms = np.sqrt(np.nansum((cube-medim.reshape((medim.shape)+(-1,)))**2,axis=(0,1))/goodpix)
+        # Check how well each star fits the median
+        goodpix = macube.count(axis=(0,1))
+        rms = np.sqrt(np.nansum((cube-medim.reshape((medim.shape)+(-1,)))**2,axis=(0,1))/goodpix)
 
     xx,yy = np.meshgrid(np.arange(npix)-nhpix,np.arange(npix)-nhpix)
     rr = np.sqrt(xx**2+yy**2)        
@@ -744,7 +754,10 @@ class PSFFitter(object):
         """ Make an empirical look-up table for the residuals."""
 
         # Make the empirical EPSF
-        cube = self.psf.resid(self.cat,self.image,fillvalue=np.nan)
+        cube = starcube(self.cat, self.image, npix=self.psf.npix, mask_aware=True)
+        axis = np.arange(self.psf.npix) - self.psf.npix // 2
+        xx, yy = np.meshgrid(axis, axis)
+        cube -= self.psf(xx, yy, pars=[1.0, 0.0, 0.0])[:, :, None]
         coords = (self.cat['x'].data,self.cat['y'].data)
         epsf,nbadstar,rms = mkempirical(cube,order=order,coords=coords,shape=self.image.shape,lookup=True)
         lookup = models.PSFEmpirical(epsf,imshape=self.image.shape,order=order,lookup=True)
@@ -921,7 +934,7 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
 
     # Empirical PSF - done differently
     if type(psf)==models.PSFEmpirical:
-        cube1 = starcube(cat,image,npix=psf.npix,fillvalue=np.nan)
+        cube1 = starcube(cat,image,npix=psf.npix,fillvalue=np.nan,mask_aware=True)
         coords = (cat['x'].data,cat['y'].data)
         epsf1,nbadstar1,rms1 = mkempirical(cube1,order=psf.order,coords=coords,shape=psf._shape)
         initpsf = models.PSFEmpirical(epsf1,imshape=image.shape,order=psf.order)
@@ -944,7 +957,7 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
             psfcat['iymax'][i] = bbox.iymax        
         psfcat = Table(psfcat)
         # Remake the empirical EPSF    
-        cube = starcube(psfcat,image,npix=psf.npix,fillvalue=np.nan)
+        cube = starcube(psfcat,image,npix=psf.npix,fillvalue=np.nan,mask_aware=True)
         epsf,nbadstar,rms = mkempirical(cube,order=psf.order,coords=coords,shape=psf._shape)
         newpsf = models.PSFEmpirical(epsf,imshape=image.shape,order=psf.order)
         if verbose:
@@ -1072,9 +1085,12 @@ def _robust_stack_seed(psf, image, catalog, fitradius, maxiter, minpercdiff):
     radius = min(max(fitradius, 3.0), psf.npix // 2)
     cube = starcube(catalog, image, npix=psf.npix, mask_aware=True,
                     aligned_radius=int(np.ceil(radius)))
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)
-        stack = np.nanmedian(cube, axis=2)
+    if collapse_psf_stack is not None:
+        stack, _, _ = collapse_psf_stack(cube, True)
+    else:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)
+            stack = np.nanmedian(cube, axis=2)
     valid = np.isfinite(stack)
     center = stack.shape[0] // 2
     y, x = np.ogrid[:stack.shape[0], :stack.shape[1]]
