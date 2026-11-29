@@ -78,3 +78,44 @@ def makeimage(nstars=1000,nx=1024,ny=1024,psf=None,cat=None,noise=True,backgrnd=
     image = CCDData(im,err,unit='adu')
     
     return image
+
+
+
+def tutorial_star_field(seed=23):
+    """Return the synthetic star field used in the photometry tutorial.
+
+    The image includes a sky gradient, Gaussian noise with a per-pixel
+    standard deviation of one count, 196 stars, and a small bad-pixel mask.
+    The background is estimated on demand.
+    """
+    rng = np.random.default_rng(seed)
+    y, x = np.mgrid[:240, :240]
+    data = 40 + 0.035 * x + 0.02 * y + rng.normal(0, 1, x.shape)
+    for row in range(16, 225, 16):
+        for col in range(16, 225, 16):
+            xc, yc = (col, row) + rng.uniform(-2, 2, size=2)
+            peak = np.exp(rng.uniform(np.log(35), np.log(1200)))
+            radius_squared = (x - xc)**2 + (y - yc)**2
+            data += peak * np.exp(-radius_squared / (2 * 1.3**2))
+
+    mask = (x >= 104) & (x < 108) & (y >= 72) & (y < 88)
+    return CCDData(data, error=np.ones_like(data), mask=mask, gain=1, unit="adu")
+
+
+def tutorial_close_pair(seed=11):
+    """Return a synthetic close pair, its PSF, and the injected stars.
+
+    The returned CCDData includes the known constant sky and per-pixel errors.
+    The injected stars are given as (amplitude, x, y) tuples.
+    """
+    psf = models.PSFGaussian([1.35, 1.35, 0.0], npix=17)
+    truth = [(70.0, 23.2, 21.1), (56.0, 28.5, 21.4)]  # amplitude, x, y
+    y, x = np.mgrid[:44, :55]
+    sky = np.full(x.shape, 20.0)
+    error = np.ones_like(sky)
+    rng = np.random.default_rng(seed)
+    data = sky + rng.normal(0, 1, x.shape)
+    for star in truth:
+        data += psf(x, y, star)
+    image = CCDData(data, sky=sky, error=error)
+    return image, psf, truth

@@ -1,48 +1,24 @@
-"""Generate the synthetic FITS image and figures used in the tutorial."""
+"""Generate the star-field figures used in the tutorial."""
 
 import argparse
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
-from astropy.io import fits
 from matplotlib.patches import Ellipse
 
-from prometheus import aperture, detection, morphology
-from prometheus.ccddata import CCDData
+from prometheus import aperture, detection, morphology, synth
 from prometheus.prometheus import run
 
 
-def make_field(path):
-    # [image]
-    rng = np.random.default_rng(23)
-    y, x = np.mgrid[:240, :240]
-    data = 40 + 0.035 * x + 0.02 * y + rng.normal(0, 1, x.shape)
-    for row in range(16, 225, 16):
-        for col in range(16, 225, 16):
-            xc, yc = (col, row) + rng.uniform(-2, 2, size=2)
-            peak = np.exp(rng.uniform(np.log(35), np.log(1200)))
-            data += peak * np.exp(-((x - xc)**2 + (y - yc)**2) / (2 * 1.3**2))
-
-    mask = (x >= 104) & (x < 108) & (y >= 72) & (y < 88)
-    header = fits.Header({"IMAGTYPE": "Prometheus", "BUNIT": "adu", "GAIN": 1})
-    fits.HDUList([
-        fits.PrimaryHDU(data, header=header),
-        fits.ImageHDU(np.ones_like(data), name="ERROR"),
-        fits.ImageHDU(mask.astype(np.uint8), name="MASK"),
-    ]).writeto(path, overwrite=True)
-    # [/image]
-
-
-def extract(path):
+def extract(image):
     # [extraction]
-    image = CCDData.read(str(path))
     sky = image.sky
     objects, segments = detection.detect(
         image, nsigma=3, native_deblend=True, segmentation_map=True
     )
     # [/extraction]
-    return image, sky, objects, segments
+    return sky, objects, segments
 
 
 def measure(image, objects, segments):
@@ -55,10 +31,10 @@ def measure(image, objects, segments):
     return shapes, phot
 
 
-def fit(path):
+def fit(image):
     # [fit]
     catalog, model, sky, psf = run(
-        str(path), ndetsigma=3, npsfpix=15, psfrobust=True, native_deblend=True
+        image, ndetsigma=3, npsfpix=15, psfrobust=True, native_deblend=True
     )
     print(catalog["x", "y", "psfflux", "psfflux_error"][:5])
     # [/fit]
@@ -132,11 +108,10 @@ def main():
     parser.add_argument("output", type=Path)
     out = parser.parse_args().output
     out.mkdir(parents=True, exist_ok=True)
-    path = out / "star-field.fits"
-    make_field(path)
-    image, sky, objects, segments = extract(path)
+    image = synth.tutorial_star_field()
+    sky, objects, segments = extract(image)
     shapes, phot = measure(image, objects, segments)
-    catalog, model, _, psf = fit(path)
+    catalog, model, _, psf = fit(image.copy())
     save_extraction(image, sky, objects, out)
     save_measurements(image, sky, shapes, phot, out)
     save_fit(image, model, psf, out)

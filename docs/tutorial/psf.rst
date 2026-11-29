@@ -9,10 +9,10 @@ aligned median stack and refines it using the original stellar pixels.
 
 .. code-block:: python
 
-    from prometheus.ccddata import CCDData
+    from prometheus import synth
     from prometheus.prometheus import run
 
-    image = CCDData.read("star-field.fits")
+    image = synth.tutorial_star_field()
     catalog, model, sky, psf = run(
         image, ndetsigma=3, npsfpix=15, psfrobust=True, native_deblend=True
     )

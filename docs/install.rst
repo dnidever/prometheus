@@ -23,6 +23,8 @@ For the optional SEP backend, install the extra:
 
     python -m pip install "theprometheus[sep]"
 
+.. _install-from-source:
+
 Building from source
 ====================
 

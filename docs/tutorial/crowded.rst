@@ -6,14 +6,6 @@ Deblending can turn that patch into two catalog entries, giving the PSF
 fitter two positions to start from. This example compares both detection
 settings and fits the same pair with the simultaneous and sequential solvers.
 
-Download :download:`crowded_field.py <crowded_field.py>` to reproduce the
-figure and print the fitted fluxes.
-
-.. code-block:: bash
-
-    python -m pip install "theprometheus>=1.1.0"
-    python crowded_field.py crowded-field.png
-
 Build a close pair
 ------------------
 
@@ -21,17 +13,16 @@ The stars are 5.3 pixels apart, about 1.7 times the Gaussian PSF FWHM.
 The input and fitting PSFs are identical, and the sky and noise scale are
 known. This isolates the effect of the source count and fitting method.
 
+``tutorial_close_pair()`` is available in the development build.
+See :ref:`install-from-source` for that build.
+
 .. code-block:: python
 
-    import numpy as np
-    from prometheus import allfit, detection, groupfit, models
-    from prometheus.ccddata import CCDData
+    from prometheus import allfit, detection, groupfit, synth
 
-.. literalinclude:: crowded_field.py
-   :language: python
-   :start-after: # [simulate]
-   :end-before: # [/simulate]
-   :dedent: 4
+    image, psf, truth = synth.tutorial_close_pair()
+
+``truth`` holds the injected amplitude and position of each star.
 
 Detect one component or two sources
 -----------------------------------

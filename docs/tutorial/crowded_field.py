@@ -6,24 +6,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 
-from prometheus import allfit, detection, groupfit, models
-from prometheus.ccddata import CCDData
-
-
-def simulate():
-    # [simulate]
-    psf = models.PSFGaussian([1.35, 1.35, 0.0], npix=17)
-    truth = [(70.0, 23.2, 21.1), (56.0, 28.5, 21.4)]  # amplitude, x, y
-    y, x = np.mgrid[:44, :55]
-    sky = np.full(x.shape, 20.0)
-    error = np.ones_like(sky)
-    rng = np.random.default_rng(11)
-    data = sky + rng.normal(0, 1, x.shape)
-    for star in truth:
-        data += psf(x, y, star)
-    image = CCDData(data, sky=sky, error=error)
-    # [/simulate]
-    return image, psf, truth
+from prometheus import allfit, detection, groupfit, synth
 
 
 def detect_pair(image):
@@ -80,7 +63,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("figure", type=Path)
     output = parser.parse_args().figure
-    image, psf, truth = simulate()
+    image, psf, truth = synth.tutorial_close_pair()
     merged, merged_labels, split, split_labels = detect_pair(image)
     simultaneous, simultaneous_model, sequential, sequential_model = fit_pair(image, psf, split)
 
