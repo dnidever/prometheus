@@ -90,3 +90,56 @@ def test_native_kron_aperture_recovers_gaussian_flux():
     assert result["kronrad"][0] == pytest.approx(np.sqrt(np.pi/2), abs=0.02)
     assert result["flux_auto"][0] == pytest.approx(source.sum(), rel=0.015)
     assert result["flag_auto"][0] == 0
+
+
+def test_robust_aperture_rejects_bright_sector_and_preserves_ordinary_flux():
+    y, x = np.mgrid[:51, :51]
+    r2 = (x - 25.2)**2 + (y - 24.9)**2
+    clean = 100 * np.exp(-r2 / (2 * 2.2**2))
+    contaminated = clean.copy()
+    contaminated[25:27, 31:33] += 400
+    errors = np.ones_like(clean)
+    background = np.zeros_like(clean)
+    cat = Table({"x": [25.2], "y": [24.9]})
+    good = CCDData(clean, sky=background, error=errors)
+    bad = CCDData(contaminated, sky=background, error=errors)
+    clean_result = aperture.aperphot(good, cat, aper=9, robust=True)
+    result = aperture.aperphot(bad, cat, aper=9, robust=True)
+    ordinary = aperture.aperphot(bad, cat, aper=9, method="native")
+
+    assert result["flux_aper1"][0] == ordinary["flux_aper1"][0]
+    assert result["flux_aper1"][0] > clean_result["flux_aper1"][0] + 1500
+    assert result["flux_robust_aper1"][0] == pytest.approx(clean_result["flux_aper1"][0], rel=0.025)
+    assert result["flag_robust_aper1"][0] & 8
+    assert result["area_robust_aper1"][0] < result["area_aper1"][0]
+
+
+def test_robust_aperture_keeps_a_bright_ring_and_flags_missing_coverage():
+    y, x = np.mgrid[:35, :35]
+    r = np.hypot(x - 17., y - 17.)
+    data = np.where((r > 3.5) & (r <= 6.5), 20., 0.)
+    catalog = Table({"x": [17.], "y": [17.]})
+    background = np.zeros_like(data)
+    error = np.ones_like(data)
+    complete = CCDData(data, sky=background, error=error)
+    measurement = aperture.aperphot(complete, catalog, aper=7.5, robust=True)
+    assert measurement["flux_robust_aper1"][0] == pytest.approx(
+        measurement["flux_aper1"][0], rel=0.03
+    )
+    assert measurement["flag_robust_aper1"][0] == 0
+
+    mask = (x >= 15) & (r > 2)
+    partial = CCDData(data, sky=background, error=error, mask=mask)
+    measurement = aperture.aperphot(partial, catalog, aper=7.5, robust=True)
+    assert np.isfinite(measurement["flux_aper1"][0])
+    assert np.isnan(measurement["flux_robust_aper1"][0])
+    assert measurement["flag_robust_aper1"][0] & 16
+
+
+def test_robust_aperture_retains_uniform_elliptical_aperture():
+    data = np.ones((45, 45))
+    image = CCDData(data, sky=np.zeros_like(data), error=np.ones_like(data))
+    cat = Table({"x": [22.], "y": [22.], "a": [1.2], "b": [0.8], "theta": [0.6]})
+    result = aperture.aperphot(image, cat, robust=True)
+    assert result["flag_robust_auto"][0] == 0
+    assert result["flux_robust_auto"][0] == pytest.approx(result["flux_auto"][0], rel=0.003)

@@ -29,7 +29,8 @@ const bool* mask_data(const Mask& mask, Index ny, Index nx) {
     return mask.data();
 }
 
-float median(std::vector<float>& values) {
+template <class T>
+T median(std::vector<T>& values) {
     const auto mid = values.begin() + values.size() / 2;
     std::nth_element(values.begin(), mid, values.end());
     if (values.size() % 2) {
@@ -436,14 +437,135 @@ MeasurementArray morphology(const MeasurementArray& data, const MeasurementArray
     return result;
 }
 
+constexpr int high_sector_flag = 8, insufficient_sectors_flag = 16;
+
+struct Sector {
+    double flux = 0.0;
+    double area = 0.0;
+    double variance = 0.0;
+};
+
+class RobustAnnuli {
+public:
+    RobustAnnuli(double radius, double core, double width, int sectors, double rejection)
+        : radius_(radius), core_(core), width_(width), sectors_(sectors), rejection_(rejection) {
+        const double count = std::ceil((radius - core) / width);
+        if (count > 0 && count <= 4096 && sectors > 0) {
+            width_ = (radius - core) / count;
+            rings_.resize(static_cast<std::size_t>(count) * sectors);
+        }
+    }
+
+    bool active() const { return !rings_.empty(); }
+
+    void add(double u, double v, double flux, double variance, double coverage) {
+        const double r2 = u*u + v*v;
+        if (r2 > 1) {
+            return;
+        }
+        const double radial = radius_ * std::sqrt(r2);
+        if (radial < core_) {
+            core_flux_ += flux * coverage;
+            core_area_ += coverage;
+            return;
+        }
+        const std::size_t ring = std::min(
+            static_cast<std::size_t>((radial - core_) / width_),
+            rings_.size() / sectors_ - 1
+        );
+        constexpr double two_pi = 6.2831853071795864769;
+        double angle = std::atan2(v, u);
+        if (angle < 0) {
+            angle += two_pi;
+        }
+        const int sector = std::min(static_cast<int>(angle / two_pi * sectors_), sectors_ - 1);
+        auto& value = rings_[ring * sectors_ + sector];
+        value.area += coverage;
+        value.flux += flux * coverage;
+        // Area-weighted variance is a conservative noise floor for split pixels.
+        value.variance += variance * coverage;
+    }
+
+    std::array<double, 3> summarize(int flags) const {
+        constexpr double pi = 3.1415926535897932385;
+        double flux = core_flux_, area = core_area_;
+        if (core_area_ == 0) {
+            flags |= insufficient_sectors_flag;
+        }
+        std::vector<double> levels, noise, deviations;
+        for (std::size_t ring = 0; ring < rings_.size() / sectors_; ++ring) {
+            const double inner = core_ + ring * width_;
+            const double outer = std::min(inner + width_, radius_);
+            const double ring_area = pi * (outer*outer - inner*inner);
+            const double sector_area = ring_area / sectors_;
+            levels.clear();
+            noise.clear();
+            deviations.clear();
+            for (int i = 0; i < sectors_; ++i) {
+                const auto& sector = rings_[ring * sectors_ + i];
+                if (sector.area >= 0.5 * sector_area && sector.area > 0) {
+                    levels.push_back(sector.flux / sector.area);
+                    noise.push_back(std::sqrt(sector.variance) / sector.area);
+                }
+            }
+            if (levels.size() <= static_cast<std::size_t>(sectors_ / 2)) {
+                flags |= insufficient_sectors_flag;
+                continue;
+            }
+            const double center = median(levels);
+            for (double level : levels) {
+                deviations.push_back(std::abs(level - center));
+            }
+            const double limit = center + rejection_ * std::max(
+                1.4826 * median(deviations), median(noise)
+            );
+            levels.clear();
+            for (int i = 0; i < sectors_; ++i) {
+                const auto& sector = rings_[ring * sectors_ + i];
+                if (sector.area < 0.5 * sector_area || sector.area == 0) {
+                    continue;
+                }
+                const double level = sector.flux / sector.area;
+                if (level > limit) {
+                    flags |= high_sector_flag;
+                } else {
+                    levels.push_back(level);
+                    area += sector.area;
+                }
+            }
+            if (levels.size() <= static_cast<std::size_t>(sectors_ / 2)) {
+                flags |= insufficient_sectors_flag;
+            } else {
+                flux += median(levels) * ring_area;
+            }
+        }
+        if (flags & insufficient_sectors_flag) {
+            flux = std::numeric_limits<double>::quiet_NaN();
+        }
+        return {flux, area, static_cast<double>(flags)};
+    }
+
+private:
+    double radius_, core_, width_;
+    int sectors_;
+    double rejection_;
+    double core_flux_ = 0.0, core_area_ = 0.0;
+    std::vector<Sector> rings_;
+};
+
 MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray& sky,
                            const MeasurementArray& errors, const Mask& mask,
                            const MeasurementArray& coords, double radius, int subpixels,
-                           double gain, bool adaptive) {
+                           double gain, bool adaptive, int robust_sectors,
+                           double robust_core, double robust_width, double robust_sigma) {
     if (data.ndim() != 2 || !image_shape(sky, data.shape(0), data.shape(1)) ||
         !image_shape(errors, data.shape(0), data.shape(1)) || coords.ndim() != 2 ||
         coords.shape(1) != 5 || !std::isfinite(radius) || radius <= 0 ||
-        subpixels < 1 || subpixels > 32 || !std::isfinite(gain) || gain < 0) {
+        subpixels < 1 || subpixels > 32 || !std::isfinite(gain) || gain < 0 ||
+        (robust_sectors != 0 && (robust_sectors < 4 || robust_sectors > 64 ||
+         !std::isfinite(robust_core) || robust_core <= 0 ||
+         !std::isfinite(robust_width) || robust_width <= 0 ||
+         !std::isfinite(robust_sigma) || robust_sigma <= 0))) {
         throw py::value_error("Invalid aperture photometry inputs");
     }
     const Index ny = data.shape(0), nx = data.shape(1);
@@ -451,7 +573,8 @@ MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray&
     const auto* image = data.data();
     const auto* background = sky.data();
     const auto* noise = errors.data();
-    MeasurementArray result({coords.shape(0), Index{5}});
+    const bool robust = robust_sectors != 0;
+    MeasurementArray result({coords.shape(0), robust ? Index{8} : Index{5}});
     auto out = result.mutable_unchecked<2>();
     auto sources = coords.unchecked<2>();
     const double fraction = 1.0 / (subpixels * subpixels);
@@ -462,6 +585,11 @@ MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray&
             out(i, 0) = out(i, 1) = out(i, 4) = std::numeric_limits<double>::quiet_NaN();
             out(i, 2) = 0;
             out(i, 3) = empty_flag;
+            if (robust) {
+                out(i, 5) = out(i, 0);
+                out(i, 6) = 0;
+                out(i, 7) = empty_flag;
+            }
             continue;
         }
         const double a = sources(i, 2), b = sources(i, 3), theta = sources(i, 4);
@@ -515,6 +643,9 @@ MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray&
         };
         const double corner = std::sqrt(0.5) / std::min(ax, by);
         const double inside = std::max(1 - corner, 0.0), outside = 1 + corner;
+        const double equivalent_radius = robust ? std::sqrt(ax * by) : 0;
+        RobustAnnuli annuli(equivalent_radius, robust_core, robust_width,
+                            robust_sectors, robust_sigma);
         double flux = 0, variance = 0, area = 0;
         for (Index iy = box.y0; iy < box.y1; ++iy) {
             for (Index ix = box.x0; ix < box.x1; ++ix) {
@@ -548,6 +679,17 @@ MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray&
                 flux += coverage * value;
                 const double poisson = gain > 0 ? std::max(value, 0.0) / gain : 0.0;
                 variance += coverage * coverage * (error*error + poisson);
+                if (annuli.active()) {
+                    for (int sy = 0; sy < subpixels; ++sy) {
+                        const double sy_offset = dy + (sy + 0.5)/subpixels - 0.5;
+                        for (int sx = 0; sx < subpixels; ++sx) {
+                            const double sx_offset = dx + (sx + 0.5)/subpixels - 0.5;
+                            const double u = (ca*sx_offset + sa*sy_offset) * inv_ax;
+                            const double v = (ca*sy_offset - sa*sx_offset) * inv_by;
+                            annuli.add(u, v, value, error*error + poisson, fraction);
+                        }
+                    }
+                }
             }
         }
         if (area == 0) {
@@ -560,6 +702,15 @@ MeasurementArray apertures(const MeasurementArray& data, const MeasurementArray&
         out(i, 2) = area;
         out(i, 3) = flags;
         out(i, 4) = kron;
+        if (robust) {
+            const auto summary = annuli.active() && area > 0
+                ? annuli.summarize(flags)
+                : std::array<double, 3>{
+                    equivalent_radius > robust_core ? std::numeric_limits<double>::quiet_NaN() : out(i, 0),
+                    area, static_cast<double>(flags | (equivalent_radius > robust_core ? insufficient_sectors_flag : 0))
+                };
+            std::copy(summary.begin(), summary.end(), &out(i, 5));
+        }
     }
     return result;
 }
@@ -570,5 +721,9 @@ void bind_extraction(py::module_& module) {
     module.def("estimate_background", &background);
     module.def("detect_sources", &detect);
     module.def("measure_morphology", &morphology);
-    module.def("measure_apertures", &apertures);
+    module.def("measure_apertures", &apertures,
+               py::arg("data"), py::arg("sky"), py::arg("errors"), py::arg("mask"),
+               py::arg("coords"), py::arg("radius"), py::arg("subpixels"), py::arg("gain"),
+               py::arg("adaptive"), py::arg("robust_sectors") = 0, py::arg("robust_core") = 1.5,
+               py::arg("robust_width") = 1.0, py::arg("robust_sigma") = 3.5);
 }
