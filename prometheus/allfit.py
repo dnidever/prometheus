@@ -70,7 +70,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
        To pre-group the stars, add a "group_id" in the catalog.
     method : str, optional
        Method to use for solving the non-linear least squares problem: "cholesky",
-       "qr", "svd", and "curve_fit".  Default is "cholesky".
+       "qr", "svd", "sparse", "htcen", "curve_fit", or "sequential". Default is "qr".
+       "sequential" updates the shared residual after each star.
     fitradius : float, optional
        The fitting radius in pixels.  By default the PSF FWHM is used.
     recenter : boolean, optional
@@ -85,7 +86,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
     reskyiter : int, optional
        After how many iterations to re-calculate the sky background. Default is 2.
     nofreeze : boolean, optional
-       Do not freeze any parameters even if they have converged.  Default is False.
+       Do not freeze any parameters even if they have converged. Default is False.
+       The sequential solver always revisits all stars until the sweep converges.
     skyfit : boolean, optional
        Fit a constant sky offset with the stellar parameters.  Default is True.
     verbose : boolean, optional
@@ -116,8 +118,8 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
 
     # Check the method
     method = str(method).lower()    
-    if method not in ['cholesky','svd','qr','sparse','htcen','curve_fit']:
-        raise ValueError('Only cholesky, svd, qr, sparse, htcen or curve_fit methods currently supported')
+    if method not in ['cholesky','svd','qr','sparse','htcen','curve_fit','sequential']:
+        raise ValueError('Only cholesky, svd, qr, sparse, htcen, curve_fit or sequential methods currently supported')
         
     nstars = np.array(cat).size
     ny,nx = image.data.shape
