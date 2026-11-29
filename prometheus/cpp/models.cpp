@@ -1093,7 +1093,9 @@ py::object group_model_jacobian(
 using StarVector = std::array<double, 3>;
 using StarMatrix = std::array<StarVector, 3>;
 
-bool solve_star_step(StarMatrix normal, StarVector rhs, int count, StarVector& step) {
+template <std::size_t N>
+bool solve_star_step(std::array<std::array<double, N>, N> normal,
+                     std::array<double, N> rhs, int count, std::array<double, N>& step) {
     // Cholesky factorization of the small weighted normal matrix. Fall back
     // to the Python SVD solve when the local Jacobian is poorly conditioned.
     double scale = 0.0;
@@ -1129,6 +1131,125 @@ bool solve_star_step(StarMatrix normal, StarVector rhs, int count, StarVector& s
         }
     }
     return true;
+}
+
+using LocalVector = std::array<double, 4>;
+
+py::tuple profile_psf_stars(
+    const DoubleArray& x, const DoubleArray& y, const DoubleArray& flux,
+    const DoubleArray& error, const IndexArray& offsets, const DoubleArray& seeds,
+    int psf_type, const DoubleArray& shape, double radius, int osamp, double clip) {
+    const auto count = x.size(), stars = seeds.ndim() == 2 ? seeds.shape(0) : 0;
+    if (x.ndim() != 1 || y.ndim() != 1 || flux.ndim() != 1 || error.ndim() != 1 ||
+        y.size() != count || flux.size() != count || error.size() != count ||
+        seeds.ndim() != 2 || seeds.shape(1) != 3 || offsets.ndim() != 1 ||
+        offsets.size() != stars + 1 || *offsets.data(0) != 0 ||
+        *offsets.data(stars) != count || shape.ndim() != 1 ||
+        psf_type < 1 || psf_type > 5 || (osamp != 1 && osamp != 4) ||
+        !std::isfinite(clip) || clip <= 0) {
+        throw py::value_error("Invalid PSF star profiling arguments");
+    }
+    DoubleArray residual(count);
+    DoubleArray fitted({stars, py::ssize_t{4}});
+    auto* out = residual.mutable_data();
+    auto diagnostics = fitted.mutable_unchecked<2>();
+    const auto initial = seeds.unchecked<2>();
+    DoubleArray parameters(3 + shape.size());
+    std::copy_n(shape.data(), shape.size(), parameters.mutable_data() + 3);
+    const double norm = 1.0 / (osamp * osamp);
+    for (py::ssize_t i = 0; i < stars; ++i) {
+        const auto begin = *offsets.data(i), end = *offsets.data(i + 1);
+        if (begin < 0 || end < begin || end > count) {
+            throw py::value_error("Invalid PSF star pixel offsets");
+        }
+        LocalVector current{std::max(initial(i, 0), 1.0), initial(i, 1), initial(i, 2), 0.0};
+        const auto profile = [&](auto parse, auto evaluate) {
+            const auto evaluate_pixels = [&](const LocalVector& star, int nderiv,
+                                             auto accumulate) {
+                std::copy_n(star.begin(), 3, parameters.mutable_data());
+                const auto p = parse(parameters);
+                for (auto j = begin; j < end; ++j) {
+                    const double px = *x.data(j), py = *y.data(j);
+                    std::array<double, 4> values{};
+                    for (int iy = 0; iy < osamp; ++iy) {
+                        for (int ix = 0; ix < osamp; ++ix) {
+                            evaluate(px + (ix + 0.5) / osamp - 0.5,
+                                     py + (iy + 0.5) / osamp - 0.5,
+                                     p, nderiv, values.data());
+                        }
+                    }
+                    if (std::hypot(px - star[1], py - star[2]) > radius) {
+                        values.fill(0.0);
+                    }
+                    const double err = *error.data(j);
+                    const double z = (*flux.data(j) - values[0] * norm - star[3]) / err;
+                    accumulate(j, z, LocalVector{values[1] * norm / err, values[2] * norm / err,
+                                                 values[3] * norm / err, 1.0 / err});
+                }
+            };
+            const auto loss = [clip](double z) {
+                const double distance = std::abs(z);
+                return distance <= clip ? 0.5 * z * z : clip * (distance - 0.5 * clip);
+            };
+            for (int iter = 0; iter < 12 && end - begin > 4; ++iter) {
+                std::array<LocalVector, 4> normal{};
+                LocalVector rhs{}, step{};
+                double cost = 0.0;
+                evaluate_pixels(current, 3, [&](auto, double z, const LocalVector& jac) {
+                    cost += loss(z);
+                    const double weight = std::abs(z) <= clip ? 1.0 : clip / std::abs(z);
+                    for (int a = 0; a < 4; ++a) {
+                        const double weighted = jac[a] * weight;
+                        rhs[a] += weighted * z;
+                        for (int b = 0; b <= a; ++b) {
+                            normal[a][b] += weighted * jac[b];
+                        }
+                    }
+                });
+                if (!solve_star_step(normal, rhs, 4, step)) {
+                    break;
+                }
+                bool improved = false;
+                double relative_change = 0.0;
+                for (double fraction : {1.0, 0.5, 0.25, 0.125}) {
+                    LocalVector trial = current;
+                    for (int k = 0; k < 4; ++k) {
+                        trial[k] += fraction * step[k];
+                    }
+                    trial[0] = std::max(trial[0], 1e-8);
+                    for (int k = 1; k < 3; ++k) {
+                        trial[k] = std::clamp(trial[k], initial(i, k) - 2, initial(i, k) + 2);
+                    }
+                    double trial_cost = 0.0;
+                    evaluate_pixels(trial, 0, [&](auto, double z, const auto&) { trial_cost += loss(z); });
+                    if (trial_cost < cost) {
+                        for (int k = 0; k < 4; ++k) {
+                            const double scale = (k == 1 || k == 2) ? 1.0 : std::max(std::abs(current[k]), 1.0);
+                            relative_change = std::max(relative_change, std::abs(trial[k] - current[k]) / scale);
+                        }
+                        current = trial;
+                        improved = true;
+                        break;
+                    }
+                }
+                if (!improved || relative_change < 1e-6) {
+                    break;
+                }
+            }
+            evaluate_pixels(current, 0, [&](auto j, double z, const auto&) { out[j] = z; });
+        };
+        switch (psf_type) {
+            case 1: profile(parse_gaussian_parameters, evaluate_gaussian_sample); break;
+            case 2: profile(parse_moffat_parameters, evaluate_moffat_sample); break;
+            case 3: profile(parse_penny_parameters, evaluate_penny_sample); break;
+            case 4: profile(parse_gausspow_parameters, evaluate_gausspow_sample); break;
+            case 5: profile(parse_sersic_parameters, evaluate_sersic_sample); break;
+        }
+        for (int k = 0; k < 4; ++k) {
+            diagnostics(i, k) = current[k];
+        }
+    }
+    return py::make_tuple(std::move(residual), std::move(fitted));
 }
 
 py::object sequential_sweep(
@@ -1608,6 +1729,7 @@ PYBIND11_MODULE(_models_cpp, module) {
                py::arg("centroid_free") = py::none());
     module.def("line_search_costs", &line_search_costs);
     module.def("sequential_sweep", &sequential_sweep);
+    module.def("profile_psf_stars", &profile_psf_stars);
     module.def("forced_amplitudes_f32", &forced_amplitudes<float>);
     module.def("forced_amplitudes_f64", &forced_amplitudes<double>);
     module.doc() = "Native analytic model kernels for Prometheus";

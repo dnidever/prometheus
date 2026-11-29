@@ -27,9 +27,22 @@ import time
 import matplotlib
 import sep
 from . import leastsquares as lsq,models,utils
+from . import groupfit_cpp
 from .ccddata import CCDData
 
 # Fit a PSF model to multiple stars in an image
+
+try:
+    from ._models_cpp import profile_psf_stars
+except ImportError:
+    profile_psf_stars = None
+
+
+def _native_psf_type(psf):
+    if profile_psf_stars is None or psf.haslookup:
+        return None
+    return groupfit_cpp._psf_types().get(type(psf))
+
 
 def starcube(cat,image,npix=51,fillvalue=np.nan):
     """
@@ -335,7 +348,7 @@ def subtractnei(image,allcat,psfcat,psf):
 
 class PSFFitter(object):
 
-    def __init__(self,psf,image,cat,fitradius=None,verbose=False):
+    def __init__(self,psf,image,cat,fitradius=None,verbose=False,valid_only=False):
         self.verbose = verbose
         self.psf = psf
         self.image = image
@@ -406,6 +419,8 @@ class PSFFitter(object):
                 gdmask = (rr<=self.fitradius) & (image.mask[y,x]==False)
             else:
                 gdmask = rr<=self.fitradius                
+            if valid_only:
+                gdmask &= np.isfinite(flux) & np.isfinite(err) & (err > 0)
             x = x[gdmask]  # raveled
             y = y[gdmask]
             flux = flux[gdmask]
@@ -746,8 +761,73 @@ class PSFFitter(object):
         return model
 
     
+def _fit_robust_shape(fitter, psf_type, maxiter, minpercdiff):
+    """Optimize shared shape while profiling stellar parameters in C++."""
+    psf = fitter.psf
+    usable = fitter.starnpix > 4
+    good_pixels = np.repeat(usable, fitter.starnpix)
+    dof = np.count_nonzero(good_pixels) - 4 * np.count_nonzero(usable) - len(psf.params)
+    if dof <= 0:
+        raise ValueError("Too few usable pixels to fit a shared PSF")
+    x, y = np.concatenate(fitter.xlist), np.concatenate(fitter.ylist)
+    offsets = np.append(fitter.pixstart, fitter.ntotpix)
+    seeds = np.column_stack((fitter.staramp, fitter.starxcen, fitter.starycen))
+    if not np.all(np.isfinite(seeds)):
+        raise ValueError("PSF star amplitudes and positions must be finite")
+    clip = 3.0
+    lower, upper = (np.array(bound, dtype=float, copy=True) for bound in psf.bounds)
+    lower[:2] = np.maximum(lower[:2], 1e-6)
+    if psf_type == 2:
+        lower[3] = max(lower[3], 1.000001)
+    if psf_type == 5:
+        lower[2] = max(lower[2], 1e-6)
+
+    def profile(shape):
+        return profile_psf_stars(
+            x, y, fitter.imflatten, fitter.errflatten, offsets, seeds,
+            psf_type, shape, psf.radius, 4 if psf.binned is True else 1, clip,
+        )
+
+    def residual(shape):
+        return profile(shape)[0][good_pixels]
+
+    def jacobian(shape):
+        # Refit the stellar nuisance parameters at each shape perturbation.
+        base = residual(shape)
+        jac = np.empty((base.size, shape.size))
+        for j, value in enumerate(shape):
+            step = 1e-4 * max(abs(value), 1.0)
+            lo, hi = max(value - step, lower[j]), min(value + step, upper[j])
+            trial = shape.copy()
+            trial[j] = lo
+            left = base if lo == value else residual(trial)
+            trial[j] = hi
+            right = base if hi == value else residual(trial)
+            jac[:, j] = (right - left) / (hi - lo)
+        return jac
+
+    result = least_squares(
+        residual, np.clip(psf.params, lower, upper), jac=jacobian,
+        bounds=(lower, upper), loss="huber", f_scale=clip, max_nfev=3*maxiter,
+        xtol=min(1e-4, max(minpercdiff / 100, 1e-8)),
+    )
+    z, fit = profile(result.x)
+    fitter.staramp[:], fitter.starxcen[:], fitter.starycen[:] = fit[:, :3].T
+    for i, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
+        if end - start > 4:
+            r = z[start:end]
+            fitter.starchisq[i] = np.mean(r**2)
+            fitter.starrms[i] = np.sqrt(np.mean((r*fitter.errflatten[start:end])**2)) / fit[i, 0]
+        else:
+            fitter.starchisq[i] = fitter.starrms[i] = np.inf
+    inverse = np.linalg.pinv(result.jac)
+    scale = np.sum(np.minimum(z[good_pixels]**2, clip**2)) / dof
+    errors = np.sqrt(np.sum(inverse**2, axis=1) * scale)
+    return result.x, errors
+
+
 def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
-           verbose=False):
+           verbose=False, *, robust=False):
     """
     Fit PSF model to stars in an image.
 
@@ -773,6 +853,10 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
        "qr" and "svd".  Default is 1.0.
     verbose : boolean, optional
        Verbose output.
+    robust : bool, optional
+       Use Huber residual weighting and batched C++ star fits for supported
+       analytic PSFs. This path uses a bounded trust-region shape solve.
+       Empirical PSFs and builds without the extension use the existing fit.
 
     Returns
     -------
@@ -842,13 +926,17 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         return newpsf, None, None, psfcat, pf
 
     
-    pf = PSFFitter(psf,image,cat,fitradius=fitradius,verbose=False) #verbose)
+    native_type = _native_psf_type(psf) if robust else None
+    pf = PSFFitter(psf,image,cat,fitradius=fitradius,verbose=False,
+                   valid_only=native_type is not None)
     xdata = np.arange(pf.ntotpix)
     initpar = psf.params.copy()
     method = str(method).lower()
     
     # Curve_fit
-    if method=='curve_fit':    
+    if native_type is not None:
+        bestpar, perror = _fit_robust_shape(pf, native_type, maxiter, minpercdiff)
+    elif method=='curve_fit':
         # Perform the fitting
         bestpar,cov = curve_fit(pf.model,xdata,pf.imflatten,
                                 sigma=pf.errflatten,p0=initpar,jac=pf.jac)
@@ -899,10 +987,11 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
                 print('  '+str(count+1)+' '+str(bestpar)+' '+str(percdiff)+' '+str(chisq))
                 
     # Make the best model
-    bestmodel = pf.model(xdata,*bestpar)
+    if native_type is None:
+        pf.model(xdata,*bestpar)
     
     # Estimate uncertainties
-    if method != 'curve_fit':
+    if native_type is None and method != 'curve_fit':
         # Calculate covariance matrix
         cov = lsq.jac_covariance(jac,dy,wt=wt)
         perror = np.sqrt(np.diag(cov))
@@ -938,7 +1027,10 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         psfcat['iymin'][i] = bbox.iymin
         psfcat['iymax'][i] = bbox.iymax        
     psfcat = Table(psfcat)
-    
+    if native_type is not None:
+        pf.psf = newpsf.copy()
+        pf.cat = psfcat
+
     if verbose:
         print('dt = %.2f sec' % (time.time()-t0))
         
@@ -949,7 +1041,8 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
 
     
 def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei=False,
-           allcat=None,maxiter=10,minpercdiff=1.0,reject=False,maxrejiter=3,verbose=False):
+           allcat=None,maxiter=10,minpercdiff=1.0,reject=False,maxrejiter=3,verbose=False,
+           *, robust=False):
     """
     Fit PSF model to stars in an image with outlier rejection of badly-fit stars.
 
@@ -984,6 +1077,8 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
        "qr" and "svd".  Default is 1.0.
     reject : boolean, optional
        Reject PSF stars with high RMS values.  Default is False.
+    robust : bool, optional
+       Use native Huber-loss fitting for analytic PSFs when available.
     maxrejiter : int, boolean
        Maximum number of PSF star rejection iterations.  Default is 3.
     verbose : boolean, optional
@@ -1045,7 +1140,9 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
 
     # Generate an empirical image of the stars
     # and fit a model to it to get initial estimates
-    if type(psf)!=models.PSFEmpirical:
+    if len(psfcat) == 0:
+        raise ValueError("No usable PSF stars remain after the edge cut")
+    if type(psf)!=models.PSFEmpirical and not (robust and _native_psf_type(psf) is not None):
         cube = starcube(psfcat,image,npix=psf.npix,fillvalue=np.nan)
         epsf,nbadstar,rms = mkempirical(cube,order=0)
         epsfim = CCDData(epsf,error=epsf.copy()*0+1,mask=~np.isfinite(epsf))
@@ -1077,9 +1174,13 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
                     
         # Reject outliers
         if reject and nrejiter>0:
-            medrms = np.median(pcat['rms'])
-            sigrms = dln.mad(pcat['rms'].data)
-            gd, = np.where(pcat['rms'] < medrms+3*sigrms)
+            rms = np.asarray(pcat['rms'])
+            finite = np.isfinite(rms)
+            if not np.any(finite):
+                break
+            medrms = np.median(rms[finite])
+            sigrms = dln.mad(rms[finite])
+            gd = np.flatnonzero(finite & (rms <= medrms + 3*sigrms))
             nrejstar = len(psfcat)-len(gd)
             if verbose:
                 print('  RMS = %6.4f +/- %6.4f' % (medrms,sigrms))
@@ -1101,7 +1202,8 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
         # Fitting the PSF to the stars
         #-----------------------------
         newpsf,pars,perror,pcat,pf = fitpsf(curpsf,useimage,psfcat,fitradius=fitrad,method=method,
-                                            maxiter=maxiter,minpercdiff=minpercdiff,verbose=verbose)
+                                            maxiter=maxiter,minpercdiff=minpercdiff,verbose=verbose,
+                                            robust=robust)
         
         # Add information into the output catalog
         ind1,ind2 = dln.match(outcat['id'],pcat['id'])
@@ -1120,7 +1222,7 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
         
         # Stopping criteria
         if reject is False or sumpardiff<0.05 or nrejiter>=maxrejiter or nrejstar==0: flag=1
-        if subnei is True and nrejiter==0: flag=0   # iterate at least once with neighbor subtraction
+        if (subnei or (reject and robust and maxrejiter > 0)) and nrejiter == 0: flag=0   # iterate at least once with neighbor subtraction
         
         nrejiter += 1
         

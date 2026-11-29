@@ -30,7 +30,7 @@ except ImportError:
 def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
-        timestamp=False,verbose=False):
+        timestamp=False,verbose=False,*,psfrobust=False):
     """
     Run PSF photometry on an image.
 
@@ -75,6 +75,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
        Allow the centroids to be fit.  Default is True.
     reject : boolean, optional
        When constructin the PSF, reject PSF stars with high RMS values.  Default is False.
+    psfrobust : bool, optional
+       Use the C++ robust analytic PSF estimator. Default is False.
     apcorr : boolean, optional
        Apply aperture correction.  Default is False.
     timestamp : boolean, optional
@@ -197,7 +199,8 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
             # run getpsf
             psf,psfpars,psfperror,psfcat = getpsf.getpsf(initpsf,image,psfobj,fitradius=psffitradius,
                                                          lookup=lookup,lorder=lorder,subnei=psfsubnei,
-                                                         allcat=objects,reject=reject,verbose=(verbose>=2))
+                                                         allcat=objects,reject=reject,verbose=(verbose>=2),
+                                                         robust=psfrobust)
 
             # Trim the PSF
             if psftrim is not None:
