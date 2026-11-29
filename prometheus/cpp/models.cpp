@@ -1088,6 +1088,217 @@ py::object group_model_jacobian(
     return py::make_tuple(std::move(model), std::move(jacobian), std::move(used));
 }
 
+using StarVector = std::array<double, 3>;
+using StarMatrix = std::array<StarVector, 3>;
+
+bool solve_star_step(StarMatrix normal, StarVector rhs, int count, StarVector& step) {
+    // Cholesky factorization of the small weighted normal matrix. Fall back
+    // to the Python SVD solve when the local Jacobian is poorly conditioned.
+    double scale = 0.0;
+    for (int i = 0; i < count; ++i) {
+        scale = std::max(scale, normal[i][i]);
+    }
+    for (int i = 0; i < count; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            for (int k = 0; k < j; ++k) {
+                normal[i][j] -= normal[i][k] * normal[j][k];
+            }
+            if (i == j) {
+                if (!(normal[i][i] > 1e-10 * scale)) {
+                    return false;
+                }
+                normal[i][i] = std::sqrt(normal[i][i]);
+            } else {
+                normal[i][j] /= normal[j][j];
+            }
+        }
+        for (int j = 0; j < i; ++j) {
+            rhs[i] -= normal[i][j] * rhs[j];
+        }
+        rhs[i] /= normal[i][i];
+    }
+    for (int i = count - 1; i >= 0; --i) {
+        for (int j = i + 1; j < count; ++j) {
+            rhs[i] -= normal[j][i] * step[j];
+        }
+        step[i] = rhs[i] / normal[i][i];
+        if (!std::isfinite(step[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+py::object sequential_sweep(
+    const DoubleArray& x, const DoubleArray& y,
+    const py::sequence& footprints, const py::sequence& fit_pixels,
+    const IndexArray& order, const DoubleArray& parameters,
+    const DoubleArray& residual, const DoubleArray& weights,
+    const BoolArray& free, const DoubleArray& lower, const DoubleArray& upper,
+    int psf_type, const DoubleArray& shape, double radius, int osamp) {
+    const auto nstars = static_cast<py::ssize_t>(footprints.size());
+    const auto npars = 3 * nstars + 1;
+    const auto npix = x.size();
+    const auto vector_size = [](const auto& array, py::ssize_t size) {
+        return array.ndim() == 1 && array.size() == size;
+    };
+    if (!vector_size(x, npix) || !vector_size(y, npix) ||
+        !vector_size(residual, npix) || !vector_size(weights, npix) ||
+        !vector_size(parameters, npars) || !vector_size(free, npars) ||
+        !vector_size(lower, npars) || !vector_size(upper, npars) ||
+        !vector_size(order, nstars) || fit_pixels.size() != footprints.size() ||
+        shape.ndim() != 1 || psf_type < 1 || psf_type > 5 ||
+        (osamp != 1 && osamp != 4)) {
+        throw py::value_error("Invalid sequential fitting arguments");
+    }
+
+    // Work on copies so that a failed local solve leaves the whole sweep
+    // available to the Python fallback with its original inputs.
+    DoubleArray next_parameters(npars, parameters.data());
+    DoubleArray next_residual(npix, residual.data());
+    auto* pars = next_parameters.mutable_data();
+    auto* resid = next_residual.mutable_data();
+    const double norm = 1.0 / (osamp * osamp);
+    DoubleArray star_parameters(3 + shape.size());
+    std::copy_n(shape.data(), shape.size(), star_parameters.mutable_data() + 3);
+    double largest_change = 0.0;
+    for (py::ssize_t i = 0; i < nstars; ++i) {
+        const auto star = *order.data(i);
+        if (star < 0 || star >= nstars) {
+            throw py::value_error("Sequential star index is out of range");
+        }
+        const auto column = 3 * star;
+        std::array<int, 3> active{};
+        int count = 0;
+        for (int j = 0; j < 3; ++j) {
+            if (*free.data(column + j)) {
+                active[count++] = j;
+            }
+        }
+        const auto pixels = py::cast<IndexArray>(fit_pixels[star]);
+        const auto footprint = py::cast<IndexArray>(footprints[star]);
+        if (pixels.ndim() != 1 || footprint.ndim() != 1) {
+            throw py::value_error("Sequential pixel indices must be one-dimensional");
+        }
+        if (count == 0 || pixels.size() == 0) {
+            continue;
+        }
+
+        const StarVector old{pars[column], pars[column + 1], pars[column + 2]};
+        const StarVector limits{std::max(std::abs(old[0]) * 0.25, 1.0), 0.2, 0.2};
+        const auto update = [&](auto parse, auto evaluate) {
+            const auto profile = [&](const StarVector& trial) {
+                std::copy(trial.begin(), trial.end(), star_parameters.mutable_data());
+                return parse(star_parameters);
+            };
+            const auto sample = [&](py::ssize_t pixel, const auto& p,
+                                    const StarVector& trial, int derivatives) {
+                if (pixel < 0 || pixel >= npix) {
+                    throw py::value_error("Sequential pixel index is out of range");
+                }
+                const double px = *x.data(pixel), py = *y.data(pixel);
+                std::array<double, 4> values{};
+                for (int iy = 0; iy < osamp; ++iy) {
+                    const double dy = (iy + 0.5) / osamp - 0.5;
+                    for (int ix = 0; ix < osamp; ++ix) {
+                        const double dx = (ix + 0.5) / osamp - 0.5;
+                        evaluate(px + dx, py + dy, p, derivatives, values.data());
+                    }
+                }
+                const double dx = px - trial[1], dy = py - trial[2];
+                if (std::sqrt(dx * dx + dy * dy) > radius) {
+                    values[0] = 0.0;
+                }
+                for (auto& value : values) {
+                    value *= norm;
+                }
+                return values;
+            };
+            const auto previous = profile(old);
+            StarMatrix normal{};
+            StarVector rhs{}, step{};
+            std::vector<double> target(pixels.size());
+            double start_cost = 0.0;
+            for (py::ssize_t j = 0; j < pixels.size(); ++j) {
+                const auto pixel = *pixels.data(j);
+                const auto values = sample(pixel, previous, old, 3);
+                const double weight = *weights.data(pixel);
+                const double error = resid[pixel];
+                target[j] = error + values[0];
+                start_cost += weight * error * error;
+                for (int a = 0; a < count; ++a) {
+                    const double weighted_derivative = weight * values[active[a] + 1];
+                    rhs[a] += weighted_derivative * error;
+                    for (int b = 0; b <= a; ++b) {
+                        normal[a][b] += weighted_derivative * values[active[b] + 1];
+                    }
+                }
+            }
+            if (!solve_star_step(normal, rhs, count, step)) {
+                return false;
+            }
+            StarVector best = old;
+            double best_cost = start_cost;
+            const auto try_step = [&](double fraction) {
+                StarVector trial = old;
+                for (int a = 0; a < count; ++a) {
+                    const int j = active[a];
+                    const double delta = std::clamp(fraction * step[a], -limits[j], limits[j]);
+                    trial[j] = std::min(std::max(old[j] + delta, *lower.data(column + j)),
+                                        *upper.data(column + j));
+                }
+                const auto proposed = profile(trial);
+                double cost = 0.0;
+                for (py::ssize_t j = 0; j < pixels.size(); ++j) {
+                    const auto pixel = *pixels.data(j);
+                    const double error = target[j] - sample(pixel, proposed, trial, 0)[0];
+                    cost += *weights.data(pixel) * error * error;
+                }
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    best = trial;
+                }
+                return cost;
+            };
+            const double midpoint = try_step(0.5) - start_cost;
+            const double endpoint = try_step(1.0) - start_cost;
+            const double alpha = (endpoint - 4 * midpoint) / (4 * (endpoint - 2 * midpoint));
+            if (alpha > 0 && alpha < 1) {
+                try_step(alpha);
+            }
+            if (best != old) {
+                const auto proposed = profile(best);
+                for (py::ssize_t j = 0; j < footprint.size(); ++j) {
+                    const auto pixel = *footprint.data(j);
+                    const double before = sample(pixel, previous, old, 0)[0];
+                    resid[pixel] += before - sample(pixel, proposed, best, 0)[0];
+                }
+                for (int j = 0; j < 3; ++j) {
+                    double change = std::abs(best[j] - old[j]);
+                    if (j == 0) {
+                        change /= std::max(old[0], 0.0001);
+                    }
+                    largest_change = std::max(largest_change, 100 * change);
+                    pars[column + j] = best[j];
+                }
+            }
+            return true;
+        };
+        bool solved = false;
+        switch (psf_type) {
+            case 1: solved = update(parse_gaussian_parameters, evaluate_gaussian_sample); break;
+            case 2: solved = update(parse_moffat_parameters, evaluate_moffat_sample); break;
+            case 3: solved = update(parse_penny_parameters, evaluate_penny_sample); break;
+            case 4: solved = update(parse_gausspow_parameters, evaluate_gausspow_sample); break;
+            case 5: solved = update(parse_sersic_parameters, evaluate_sersic_sample); break;
+        }
+        if (!solved) {
+            return py::none();
+        }
+    }
+    return py::make_tuple(std::move(next_parameters), std::move(next_residual), largest_change);
+}
+
 py::tuple line_search_costs(
     const DoubleArray& flux,
     const DoubleArray& weight,
@@ -1259,6 +1470,7 @@ PYBIND11_MODULE(_models_cpp, module) {
                py::arg("centroid_residual") = py::none(),
                py::arg("centroid_free") = py::none());
     module.def("line_search_costs", &line_search_costs);
+    module.def("sequential_sweep", &sequential_sweep);
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
         "gaussian2d",

@@ -34,3 +34,59 @@ def test_sequential_recovers_blended_stars(recenter):
     fitted = (np.asarray(sky) > 0) & ~mask
     assert np.any(fitted)
     np.testing.assert_allclose((model.data + sky)[fitted], data[fitted], atol=0.2)
+
+
+@pytest.mark.parametrize("binned", [False, True])
+def test_native_sequential_sweep_matches_python(binned):
+    from prometheus import groupfit_cpp
+
+    if groupfit_cpp.sequential_sweep is None:
+        pytest.skip("C++ sequential sweep is unavailable")
+
+    psf = models.PSFMoffat([1.2, 1.4, 0.1, 2.5], npix=15, binned=binned)
+    y, x = np.mgrid[:24, :24]
+    truth = [(85., 2.2, 10.1), (60., 5.1, 10.4)]
+    data = 25. + 0.05 * np.sin(x + y)
+    for star in truth:
+        data += psf(x, y, star)
+    cat = Table({"amp": [75., 55.], "x": [2.2, 5.05], "y": [10.05, 10.5]})
+    image = CCDData(data, error=0.8 + 0.02 * x, mask=(x == 4) & (y == 10))
+    fitter = groupfit.GroupFitter(psf, image, cat, fitradius=4)
+    fitter.freezepars[1] = True
+    original = fitter.pars.copy()
+    bounds = fitter.mkbounds(original, image.shape, xoff=2)
+    order = np.arange(2)
+    fit_pixels = [
+        np.intersect1d(
+            np.searchsorted(fitter.ind1, np.ravel_multi_index((sy, sx), image.shape)),
+            footprint, assume_unique=True,
+        )
+        for sx, sy, footprint in zip(fitter.xlist0, fitter.ylist0, fitter.invindexlist)
+    ]
+    residual = fitter.imflatten - fitter.skyflatten - fitter.modelflatten
+    original_residual = residual.copy()
+    weights = 1 / fitter.errflatten**2
+    parameters, updated, change = groupfit_cpp.sweep(
+        fitter, order, fit_pixels, residual, weights, bounds,
+    )
+    np.testing.assert_array_equal(fitter.pars, original)
+    np.testing.assert_array_equal(residual, original_residual)
+    reference_change = fitter._sweep_python(
+        order, fit_pixels, residual, weights, np.sqrt(weights), bounds,
+    )
+    np.testing.assert_allclose(parameters, fitter.pars, rtol=1e-11, atol=1e-11)
+    np.testing.assert_allclose(updated, residual, atol=1e-11)
+    np.testing.assert_allclose(change, reference_change, atol=1e-10)
+
+
+def test_sequential_recovers_zero_initial_amplitude():
+    psf = models.PSFGaussian(npix=15)
+    y, x = np.mgrid[:24, :24]
+    data = 25. + psf(x, y, [50., 11.2, 11.4])
+    image = CCDData(data, error=np.ones_like(data))
+    cat = Table({"amp": [0.], "x": [11.2], "y": [11.4]})
+    result, _, _ = groupfit.fit(
+        psf, image, cat, method="sequential", fitradius=4,
+        maxiter=40, minpercdiff=0.001, reskyiter=0,
+    )
+    np.testing.assert_allclose(result["amp"], [50.], atol=0.01)

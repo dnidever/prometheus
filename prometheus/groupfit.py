@@ -701,56 +701,14 @@ class GroupFitter(object):
         self.niter = 0
         for sweep in range(1, maxiter + 1):
             self.niter = sweep
-            largest_change = 0.0
-            for star in order:
-                columns = slice(3 * star, 3 * star + 3)
-                free = self.freepars[columns]
-                pixels = fit_pixels[star]
-                if not np.any(free) or pixels.size == 0:
-                    continue
-
-                old = self.pars[columns].copy()
-                x, y = self.x[pixels], self.y[pixels]
-                model, jac = self.psf.jac((x, y), *old, retmodel=True)
-                weight = weights[pixels]
-                root_weight = root_weights[pixels]
-                target = residual[pixels] + model
-                step = np.zeros(3)
-                step[free] = np.linalg.lstsq(
-                    jac[:, free] * root_weight[:, None],
-                    residual[pixels] * root_weight, rcond=None,
-                )[0]
-                step[~np.isfinite(step)] = 0
-                lower, upper = (bound[columns][free] for bound in bounds)
-                limits = np.array([max(abs(old[0]) * 0.25, 1), 0.2, 0.2])[free]
-
-                def trial(fraction):
-                    pars = old.copy()
-                    limited_step = np.clip(fraction * step[free], -limits, limits)
-                    pars[free] = np.clip(old[free] + limited_step, lower, upper)
-                    prediction = self.psf(x, y, pars)
-                    return np.sum((target - prediction)**2 * weight), pars
-
-                start_cost = np.sum(residual[pixels]**2 * weight)
-                midpoint, endpoint = trial(0.5), trial(1.0)
-                alpha = dln.quadratic_bisector(
-                    np.array([0.0, 0.5, 1.0]),
-                    np.array([start_cost, midpoint[0], endpoint[0]]),
+            native = groupfit_cpp.sweep(self, order, fit_pixels, residual, weights, bounds)
+            if native is None:
+                largest_change = self._sweep_python(
+                    order, fit_pixels, residual, weights, root_weights, bounds,
                 )
-                candidates = [(start_cost, old), midpoint, endpoint]
-                if np.isfinite(alpha) and 0 < alpha < 1:
-                    candidates.append(trial(alpha))
-                _, best = min(candidates, key=lambda result: result[0])
-                if np.array_equal(best, old):
-                    continue
-
-                footprint = self.invindexlist[star]
-                fx, fy = self.xlist[star], self.ylist[star]
-                residual[footprint] += self.psf(fx, fy, old) - self.psf(fx, fy, best)
-                self.pars[columns] = best
-                change = np.abs(best - old)
-                change[0] /= max(old[0], 0.0001)
-                largest_change = max(largest_change, 100 * change.max())
+            else:
+                parameters, residual, largest_change = native
+                self.pars[:] = parameters
 
             if not self.freezepars[-1]:
                 delta = np.clip(np.average(residual, weights=weights), -10.0, 10.0)
@@ -768,6 +726,68 @@ class GroupFitter(object):
                 largest_change = max(largest_change, 100 * np.max(np.abs(sky_change)) / sky_scale)
             if largest_change <= minpercdiff:
                 break
+
+    def _sweep_python(self, order, fit_pixels, residual, weights, root_weights, bounds):
+        """Reference sweep for unsupported PSFs or ill-conditioned local solves."""
+        largest_change = 0.0
+        for star in order:
+            columns = slice(3 * star, 3 * star + 3)
+            free = self.freepars[columns]
+            pixels = fit_pixels[star]
+            if not np.any(free) or pixels.size == 0:
+                continue
+
+            old = self.pars[columns].copy()
+            x, y = self.x[pixels], self.y[pixels]
+            if old[0] == 0:
+                # Evaluate the amplitude derivative at unit amplitude to avoid
+                # model / amplitude in PSF implementations. At zero amplitude
+                # the spatial derivatives are zero.
+                _, jac = self.psf.jac((x, y), 1.0, *old[1:], retmodel=True)
+                jac[:, 1:] = 0
+                model = self.psf(x, y, old)
+            else:
+                model, jac = self.psf.jac((x, y), *old, retmodel=True)
+            weight = weights[pixels]
+            root_weight = root_weights[pixels]
+            target = residual[pixels] + model
+            step = np.zeros(3)
+            step[free] = np.linalg.lstsq(
+                jac[:, free] * root_weight[:, None],
+                residual[pixels] * root_weight, rcond=None,
+            )[0]
+            step[~np.isfinite(step)] = 0
+            lower, upper = (bound[columns][free] for bound in bounds)
+            limits = np.array([max(abs(old[0]) * 0.25, 1), 0.2, 0.2])[free]
+
+            def trial(fraction):
+                pars = old.copy()
+                limited_step = np.clip(fraction * step[free], -limits, limits)
+                pars[free] = np.clip(old[free] + limited_step, lower, upper)
+                prediction = self.psf(x, y, pars)
+                return np.sum((target - prediction)**2 * weight), pars
+
+            start_cost = np.sum(residual[pixels]**2 * weight)
+            midpoint, endpoint = trial(0.5), trial(1.0)
+            alpha = dln.quadratic_bisector(
+                np.array([0.0, 0.5, 1.0]),
+                np.array([start_cost, midpoint[0], endpoint[0]]),
+            )
+            candidates = [(start_cost, old), midpoint, endpoint]
+            if np.isfinite(alpha) and 0 < alpha < 1:
+                candidates.append(trial(alpha))
+            _, best = min(candidates, key=lambda result: result[0])
+            if np.array_equal(best, old):
+                continue
+
+            footprint = self.invindexlist[star]
+            fx, fy = self.xlist[star], self.ylist[star]
+            residual[footprint] += self.psf(fx, fy, old) - self.psf(fx, fy, best)
+            self.pars[columns] = best
+            change = np.abs(best - old)
+            change[0] /= max(old[0], 0.0001)
+            largest_change = max(largest_change, 100 * change.max())
+        return largest_change
 
     def cov(self):
         """ Determine the covariance matrix."""
