@@ -1,8 +1,8 @@
 @import url("bootstrap-astropy.css");
 
 div.topbar a.brand {
-    background: none;
-    background-image: none;
+    background: transparent url("prometheus-logo.png") no-repeat 10px center / 24px 24px;
+    padding-left: 38px;
 }
 
 div.topbar ul li a.homelink {
