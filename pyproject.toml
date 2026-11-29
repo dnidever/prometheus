@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 #build-backend = "hatchling.build"
 
 [project]
-name = "prometheus"
-version = "1.0.27"
+name = "theprometheus"
+version = "1.0.28"
 dependencies = [
   "numpy",
   "astropy>=4.0",
@@ -45,9 +45,23 @@ cli = [
   "click",
 ]
 
+[tool.setuptools.packages.find]
+include = ["prometheus", "prometheus.*"]
+
 [project.urls]
 #Homepage = "https://example.com"
 Documentation = "https://prometheus.readthedocs.org"
 Repository = "https://github.com/dnidever/prometheus"
 #Issues = "https://github.com/dnidever/prometheus/issues"
 #Changelog = "https://github.com/me/spam/blob/master/CHANGELOG.md"
+
+
+[tool.cibuildwheel]
+build = "cp{39,310,311,312,313,314}-*"
+skip = "*-musllinux_*"
+test-requires = ["pytest"]
+test-sources = ["tests", ".github/scripts/smoke_wheel.py"]
+test-command = [
+  "python .github/scripts/smoke_wheel.py",
+  "python -m pytest -q tests",
+]

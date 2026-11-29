@@ -21,7 +21,7 @@ def _require_sep():
     try:
         import sep
     except ImportError as exc:
-        raise ImportError("Install prometheus[sep] to use the SEP backend") from exc
+        raise ImportError("Install theprometheus[sep] to use the SEP backend") from exc
     return sep
 
 

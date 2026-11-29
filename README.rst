@@ -12,12 +12,14 @@ Authors
 Installation
 ------------
 
-To install the latest version::
+Install the distribution from PyPI::
 
-    pip install git+https://github.com/dnidever/prometheus
+    python -m pip install theprometheus
+
+Import it as ``prometheus``.
 
 Native sky estimation, source detection, and aperture photometry are the
-defaults. Install the optional ``sep`` extra to use the comparison backend,
+defaults. Install ``theprometheus[sep]`` to use the comparison backend,
 then select ``detmethod="sep"`` in ``prometheus.run`` or ``method="sep"`` in
 the standalone detection and aperture routines.
 
