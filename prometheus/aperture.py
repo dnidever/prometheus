@@ -740,7 +740,7 @@ def apercorr(psf,image,objects,psfobj,verbose=False):
     """
 
     # Get model of all stars except the PSF stars
-    ind1,ind2 = dln.match(objects['id'],psfobj['id'])
+    _, ind1, ind2 = np.intersect1d(objects['id'], psfobj['id'], return_indices=True)
     left = np.delete(np.arange(len(objects)),ind1)
     neiobj = objects[left]
     neimodel = image.copy()
@@ -816,7 +816,7 @@ def apercorr(psf,image,objects,psfobj,verbose=False):
     
     # Calculate median offset between total and PSF magnitude
     # psf - total
-    ind1,ind2 = dln.match(objects['id'],psfobj['id'])
+    _, ind1, ind2 = np.intersect1d(objects['id'], psfobj['id'], return_indices=True)
     diffmag = objects['psfmag'][ind1] - totmag[ind2]
     apcor = np.median(diffmag)   # positive value
     

@@ -1293,7 +1293,7 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
                                             robust=robust)
         
         # Add information into the output catalog
-        ind1,ind2 = dln.match(outcat['id'],pcat['id'])
+        _, ind1, ind2 = np.intersect1d(outcat['id'], pcat['id'], return_indices=True)
         outcat['reject'] = 1
         for n in pcat.columns:
             outcat[n][ind1] = pcat[n][ind2]
@@ -1324,7 +1324,7 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
         out = pf.model(xdata,*pf.psf.params)
         newpsf = pf.psf.copy()
         # Update information in the output catalog
-        ind1,ind2 = dln.match(outcat['id'],pcat['id'])
+        _, ind1, ind2 = np.intersect1d(outcat['id'], pcat['id'], return_indices=True)
         outcat['reject'] = 1
         outcat['reject'][ind1] = 0
         outcat['amp'][ind1] = pf.staramp[ind2]
