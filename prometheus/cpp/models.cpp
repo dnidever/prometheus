@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <vector>
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -884,7 +885,8 @@ py::tuple group_model_jacobian(
     double radius,
     int osamp,
     bool return_model,
-    bool return_jacobian) {
+    bool return_jacobian,
+    bool amplitude_design) {
     const auto nstars = static_cast<py::ssize_t>(star_pixels.size());
     const auto npars = 3 * nstars + 1;
     const auto npix = x.size();
@@ -909,6 +911,9 @@ py::tuple group_model_jacobian(
     auto uv = used.mutable_unchecked<1>();
     DoubleArray star_parameters(3 + shape.size());
     std::copy_n(shape.data(), shape.size(), star_parameters.mutable_data() + 3);
+    std::vector<double> design_values;
+    std::vector<py::ssize_t> design_rows;
+    IndexArray design_offsets(amplitude_design ? stars.size() + 1 : 0);
     const int nderiv = return_jacobian ? 3 : 0;
     const double norm = 1.0 / (osamp * osamp);
     for (py::ssize_t index = 0; index < stars.size(); ++index) {
@@ -918,6 +923,10 @@ py::tuple group_model_jacobian(
         }
         const auto column = star * 3;
         std::copy_n(parameters.data() + column, 3, star_parameters.mutable_data());
+        if (amplitude_design) {
+            *design_offsets.mutable_data(index) = design_values.size();
+            *star_parameters.mutable_data() = 1.0;
+        }
         const auto pixels = py::cast<IndexArray>(star_pixels[star]);
         const auto pv = pixels.unchecked<1>();
         const auto accumulate_star = [&](const auto& profile, auto evaluate) {
@@ -939,8 +948,17 @@ py::tuple group_model_jacobian(
                 const double dx = px - pars(column + 1);
                 const double dy = py - pars(column + 2);
                 // PSFBase masks the model at its footprint, but leaves derivatives intact.
-                if (return_model && std::sqrt(dx * dx + dy * dy) <= radius) {
-                    mv(pixel) += values[0] * norm;
+                if ((return_model || amplitude_design) &&
+                    !(std::sqrt(dx * dx + dy * dy) > radius)) {
+                    const double value = values[0] * norm;
+                    if (amplitude_design) {
+                        if (value != 0.0) {
+                            design_values.push_back(value);
+                            design_rows.push_back(pixel);
+                        }
+                    } else {
+                        mv(pixel) += value;
+                    }
                 }
                 for (int derivative = 0; derivative < nderiv; ++derivative) {
                     jv(pixel, column + derivative) = values[derivative + 1] * norm;
@@ -971,7 +989,38 @@ py::tuple group_model_jacobian(
                 break;
         }
     }
+    if (amplitude_design) {
+        *design_offsets.mutable_data(stars.size()) = design_values.size();
+        return py::make_tuple(DoubleArray(design_values.size(), design_values.data()),
+                              IndexArray(design_rows.size(), design_rows.data()),
+                              std::move(design_offsets), std::move(used));
+    }
     return py::make_tuple(std::move(model), std::move(jacobian), std::move(used));
+}
+
+py::tuple line_search_costs(
+    const DoubleArray& flux,
+    const DoubleArray& weight,
+    const DoubleArray& start,
+    const DoubleArray& midpoint,
+    const DoubleArray& end) {
+    const auto size = flux.size();
+    if (flux.ndim() != 1 || weight.ndim() != 1 || start.ndim() != 1 ||
+        midpoint.ndim() != 1 || end.ndim() != 1 || weight.size() != size ||
+        start.size() != size || midpoint.size() != size || end.size() != size) {
+        throw py::value_error("Line search arrays must have matching one-dimensional shapes");
+    }
+    const auto* data = flux.data();
+    const auto* weights = weight.data();
+    const std::array<const double*, 3> models{start.data(), midpoint.data(), end.data()};
+    std::array<double, 3> costs{};
+    for (py::ssize_t i = 0; i < size; ++i) {
+        for (std::size_t step = 0; step < models.size(); ++step) {
+            const double residual = data[i] - models[step][i];
+            costs[step] += residual * residual * weights[i];
+        }
+    }
+    return py::make_tuple(costs[0], costs[1], costs[2]);
 }
 
 double bilinear_sample(
@@ -1111,7 +1160,13 @@ py::tuple empirical2d(
 }  // namespace
 
 PYBIND11_MODULE(_models_cpp, module) {
-    module.def("group_model_jacobian", &group_model_jacobian);
+    module.def("group_model_jacobian", &group_model_jacobian,
+               py::arg("x"), py::arg("y"), py::arg("star_pixels"),
+               py::arg("stars"), py::arg("parameters"), py::arg("psf_type"),
+               py::arg("shape"), py::arg("radius"), py::arg("osamp"),
+               py::arg("return_model"), py::arg("return_jacobian"),
+               py::arg("amplitude_design") = false);
+    module.def("line_search_costs", &line_search_costs);
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
         "gaussian2d",

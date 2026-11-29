@@ -610,192 +610,74 @@ class GroupFitter(object):
         # Weights
         wt = 1/self.errflatten[self.usepix]**2
 
-        start_point = bestpar
-        search_gradient = dbeta
-        def obj_func(pp,m=None):
-            """ chisq given the parameters."""
-            if m is None:
-                m = self.model(xdata,*pp,trim=True)
-            chisq = np.sum((flux.ravel()-m.ravel())**2 * wt.ravel())
-            return chisq
-        def obj_grad(pp,m=None,jac=None):
-            """ Gradient of chisq wrt the parameters."""
-            if m is None and jac is None:
-                m,jac = self.jac(xdata,*pp,retmodel=True)
-            # d chisq / d parj = np.sum( 2*jac_ij*(m_i-d_i))/sig_i**2)
-            dchisq = np.sum( 2*jac * (m.ravel()-flux.ravel()).reshape(-1,1)
-                             * wt.ravel().reshape(-1,1),axis=0)
-            return dchisq
-
-        f0 = obj_func(start_point,m=m)
-        # Do our own line search with three points and a quadratic fit.
-        f1 = obj_func(start_point+0.5*search_gradient)
-        f2 = obj_func(start_point+search_gradient)
-        alpha = dln.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
-        alpha = np.minimum(np.maximum(alpha,0.0),1.0)  # 0<alpha<1
-        if ~np.isfinite(alpha):
+        midpoint = self.model(xdata, *(bestpar + 0.5 * dbeta), trim=True)
+        end = self.model(xdata, *(bestpar + dbeta), trim=True)
+        if groupfit_cpp.line_search_costs is None:
+            costs = [np.sum((flux - trial)**2 * wt) for trial in (m, midpoint, end)]
+        else:
+            costs = groupfit_cpp.line_search_costs(flux, wt, m, midpoint, end)
+        alpha = dln.quadratic_bisector(np.array([0.0, 0.5, 1.0]), np.asarray(costs))
+        alpha = np.clip(alpha, 0.0, 1.0)
+        if not np.isfinite(alpha):
             alpha = 1.0
-        # Use scipy.optimize.line_search()
-        #grad0 = obj_grad(start_point,m=m,jac=jac)        
-        #alpha,fc,gc,new_fval,old_fval,new_slope = line_search(obj_func, obj_grad, start_point, search_gradient, grad0,f0,maxiter=3)
-        #if alpha is None:  # did not converge
-        #    alpha = 1.0
-        pars_new = start_point + alpha * search_gradient
-        new_dbeta = alpha * search_gradient
-        return alpha,new_dbeta
-    
-        
-    def ampfit(self,trim=True):
-        """ Fit the amps only for the stars."""
+        return alpha, alpha * dbeta
 
-        # linear least squares problem
-        # Ax = b
-        # A is the set of models pixel values for amp, [Npix, Nstar]
-        # x is amps [Nstar] we are solving for
-        # b is pixel values, oru residflatten values
-        
-        # All parameters
-        allpars = self.pars
-        
-        A = np.zeros((self.ntotpix,self.nstars),float)
-        usepix = np.zeros(self.ntotpix,bool)
+    def ampfit(self, trim=True):
+        """Fit amplitudes at fixed positions and return one value per active star."""
+        stars = np.flatnonzero(self.freestars)
+        guess = self.pars[3 * stars]
+        free = self.freepars[3 * stars]
+        if not np.any(free):
+            return guess
 
-        # Loop over the stars and generate the model image        
-        # ONLY LOOP OVER UNFROZEN STARS
-        dostars = np.arange(self.nstars)[self.freestars]
-        guess = np.zeros(self.nfreestars,float)
-        for count,i in enumerate(dostars):
-            pars = allpars[i*3:(i+1)*3].copy()
-            guess[count] = pars[0]
-            pars[0] = 1.0  # unit amp
-            xind = self.xlist[i]
-            yind = self.ylist[i]
-            invindex = self.invindexlist[i]
-            im1 = self.psf(xind,yind,pars)
-            A[invindex,i] = im1
-            usepix[invindex] = True
+        native = groupfit_cpp.assemble(self, self.pars, stars, amplitude_design=True)
+        shape = (self.ntotpix, len(stars))
+        if native is None:
+            design = np.zeros(shape, float)
+            usepix = np.zeros(self.ntotpix, bool)
+            for column, star in enumerate(stars):
+                pars = self.pars[3 * star:3 * star + 3].copy()
+                pars[0] = 1.0
+                pixels = self.invindexlist[star]
+                design[pixels, column] = self.psf(self.xlist[star], self.ylist[star], pars)
+                usepix[pixels] = True
+            design = sparse.csc_matrix(design)
+        else:
+            values, rows, offsets, usepix = native
+            design = sparse.csc_matrix((values, rows, offsets), shape=shape)
 
-        nusepix = np.sum(usepix)
+        residual = self.resflatten - self.skyflatten - self.pars[-1]
+        if trim and not np.all(usepix):
+            design = design[usepix]
+            residual = residual[usepix]
+        residual -= design @ guess
+        guess[free] += sparse.linalg.lsqr(
+            design[:, free], residual, atol=1e-4, btol=1e-4
+        )[0]
+        return guess
 
-        # Residual data
-        dy = self.resflatten-self.skyflatten
-        
-        if trim and nusepix<self.ntotpix:
-            unused = np.arange(self.ntotpix)[~usepix]
-            A = np.delete(A,unused,axis=0)
-            dy = dy[usepix]
-
-        from scipy import sparse
-        A = sparse.csc_matrix(A)   # make sparse
-
-        # Use guess to get close to the solution
-        dy2 = dy - A.dot(guess)
-        par = sparse.linalg.lsqr(A,dy2,atol=1e-4,btol=1e-4)
-        damp = par[0]
-        amp = guess+damp
-        
-        # preconditioning!
-        
-        return amp
-
-    
     def centroid(self):
-        """ Centroid all of the stars."""
+        """Estimate position updates at fixed amplitudes."""
+        stars = np.flatnonzero(self.freestars)
+        positions = self.starpars[stars, 1:].copy()
+        residual = self.resflatten - self.skyflatten - self.pars[-1]
+        derivatives = []
+        for star in stars:
+            pixels = self.invindexlist[star]
+            coords = self.xlist[star], self.ylist[star]
+            model, jac = self.psf.jac(coords, *self.starpars[star], retmodel=True)
+            residual[pixels] -= model
+            derivatives.append(jac[:, 1:3])
 
-        # Start with the residual image and all stars subtracted.
-        # Then add in the model of one star at a time and centroid it with the best-fitting model.
+        for row, star in enumerate(stars):
+            free = self.freepars[3 * star + 1:3 * star + 3]
+            if np.any(free):
+                pixels = self.invindexlist[star]
+                positions[row, free] += lsq.cholesky_jac_solve(
+                    derivatives[row][:, free], residual[pixels]
+                )
+        return positions[:, 0], positions[:, 1]
 
-        # All parameters
-        allpars = self.pars
-
-        resid = self.image.data.copy()-self.skyim
-        
-        # Generate full models 
-        # Loop over the stars and generate the model image        
-        # ONLY LOOP OVER UNFROZEN STARS
-        fmodels = []
-        #fjac = []
-        models = []
-        jac = []
-        dostars = np.arange(self.nstars)[self.freestars]
-        usepix = np.zeros(self.ntotpix,bool)        
-        for count,i in enumerate(dostars):
-            pars = self.starpars[i]
-            #pars = allpars[i*3:(i+1)*3]
-            # Full models
-            fxind = self.fxlist[i]
-            fyind = self.fylist[i]
-            fim1 = self.psf(fxind,fyind,pars)
-            resid[fyind,fxind] -= fim1
-            fmodels.append(fim1)            
-            #fjac.append(fjac1)
-            #fusepix[finvindex] = True
-            # Only fitting models
-            xind = self.xlist[i]
-            yind = self.ylist[i]
-            invindex = self.invindexlist[i]
-            im1,jac1 = self.psf.jac((xind,yind),*pars,retmodel=True)
-            models.append(im1)
-            jac.append(jac1)
-            #usepix[invindex] = True
-
-        # Loop over all free stars and fit centroid
-        xnew = np.zeros(self.nfreestars,float)
-        ynew = np.zeros(self.nfreestars,float)
-        for count,i in enumerate(dostars):
-            pars = self.starpars[i]
-            freezepars = self.freezepars[i*3:(i+1)*3]
-            xnew[count] = pars[1]
-            ynew[count] = pars[2]
-
-            # Both x/y frozen
-            if freezepars[1]==True and freezepars[2]==True:
-                continue
-            
-            # Add the model for this star back in
-            fxind = self.fxlist[i]
-            fyind = self.fylist[i]
-            fmodel1 = fmodels[count]
-            #resid[fyind,fxind] += fmodel1
-            
-            # crowdsource, does a sum
-            #  y = 2 / integral(P*P*W) * integral(x*(I-P)*W)
-            #  where x = x/y coordinate, I = isolated stamp, P = PSF model, W = weight
-
-            # Use the derivatives instead
-            xind = self.xlist[i]
-            yind = self.ylist[i]
-            jac1 = jac[count]
-            jac1 = np.delete(jac1,0,axis=1)  # delete amp column
-            resid1 = resid[yind,xind] 
-
-            # CHOLESKY_JAC_SOLVE NEEDS THE ACTUAL RESIDUALS!!!!
-            #  with the star removed!!
-            
-            # Use cholesky to solve
-            # If only one position frozen, solve for the free one
-            # X frozen, solve for Y
-            if freezepars[1]==True:
-                jac1 = np.delete(jac1,0,axis=1)
-                dbeta = cholesky_jac_solve(jac1,resid1)
-                ynew[count] += dbeta[0]
-            # Y frozen, solve for X
-            elif freezepars[2]==True:
-                jac1 = np.delete(jac1,1,axis=1)
-                dbeta = cholesky_jac_solve(jac1,resid1)
-                xnew[count] += dbeta[0]
-            # Solve for both X and Y
-            else:
-                dbeta = cholesky_jac_solve(jac1,resid1)
-                xnew[count] += dbeta[0]
-                ynew[count] += dbeta[1]            
-
-            # Remove the star again
-            #resid[fxind,fyind] -= fmodel1
-                
-        return xnew,ynew
-        
-        
     def cov(self):
         """ Determine the covariance matrix."""
 
@@ -984,48 +866,31 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
         while (gf.niter<maxiter and maxpercdiff>minpercdiff and gf.nfreepars>0):
             start0 = time.time()
 
-            # Jacobian solvers
-            if method != 'htcen':
-                # Get the Jacobian and model
-                #  only for pixels that are affected by the "free" parameters
-                m,jac = gf.jac(xdata,*bestpar,retmodel=True,trim=True)
-                # Residuals
-                dy = gf.resflatten[gf.usepix]-gf.skyflatten[gf.usepix]-m
-                # Weights
-                wt = 1/gf.errflatten[gf.usepix]**2
-                # Solve Jacobian
-                dbeta_free = lsq.jac_solve(jac,dy,method=method,weight=wt)
-                dbeta_free[~np.isfinite(dbeta_free)] = 0.0  # deal with NaNs, shouldn't happen
-                dbeta = np.zeros(len(gf.pars),float)
-                #import pdb; pdb.set_trace()
-                dbeta[gf.freepars] = dbeta_free
-                                
-            #  htcen, crowdsource method of solving amps/fluxes first
-            #      and then centroiding to get x/y
-            else:
-                dbeta = np.zeros(3*gf.nfreestars+1,float)
-                # Solve for the amps
-                newht = gf.ampfit()
-                dbeta[0:-1:3] = gf.staramp[gf.freestars] - newht
-                gf.staramp[gf.freestars] = newht  # update the amps
-                # Solve for the positions
-                newx, newy = gf.centroid()
-                dbeta[1::3] = gf.starxcen[~gf.freezestars] - newx
-                dbeta[2::3] = gf.starycen[~gf.freezestars] - newy
-                gf.starxcen[gf.freestars] = newx
-                gf.starycen[gf.freestars] = newy
-                # trim frozen parameters from free stars
-                freestars = np.arange(gf.nstars)[gf.freestars]
-                freepars = np.zeros(3*gf.nstars,bool)
-                for count,i in enumerate(freestars):
-                    freepars1 = gf.freepars[i*3:(i+1)*3]
-                    freepars[count*3:(count+1)*3] = freepars1
-                dbeta_free = dbeta[freepars]
+            # Evaluate the current point for either update strategy.
+            m, jac = gf.jac(xdata, *bestpar, retmodel=True, trim=True)
+            dy = gf.resflatten[gf.usepix] - gf.skyflatten[gf.usepix] - m
+            wt = 1 / gf.errflatten[gf.usepix]**2
 
-            chisq = np.sum(dy**2 * wt.ravel())/len(dy)
-            
-            # Perform line search
-            alpha,new_dbeta_free = gf.linesearch(xdata,bestpar,dbeta_free,m,jac)
+            if method != 'htcen':
+                dbeta_free = lsq.jac_solve(jac, dy, method=method, weight=wt)
+            else:
+                # Estimate amplitudes first, then centroid using those amplitudes.
+                # Restore the starting point before evaluating line-search trials.
+                start_pars = gf.pars.copy()
+                trial_pars = start_pars.copy()
+                try:
+                    trial_pars[0:-1:3][gf.freestars] = gf.ampfit()
+                    gf.pars = trial_pars
+                    if recenter:
+                        newx, newy = gf.centroid()
+                        trial_pars[1::3][gf.freestars] = newx
+                        trial_pars[2::3][gf.freestars] = newy
+                finally:
+                    gf.pars = start_pars
+                dbeta_free = (trial_pars - start_pars)[gf.freepars]
+
+            dbeta_free[~np.isfinite(dbeta_free)] = 0.0
+            alpha, new_dbeta_free = gf.linesearch(xdata, bestpar, dbeta_free, m, jac)
             new_dbeta = np.zeros(len(gf.pars),float)
             new_dbeta[gf.freepars] = new_dbeta_free
             
@@ -1063,7 +928,7 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
                     print('Nfrozen stars = '+str(gf.nfreezestars))
                     print('Nfree pars = '+str(npar))
             else:
-                gf.pars = bestpar            
+                gf.pars = bestpar_all.copy()
             maxpercdiff = np.max(percdiff)
 
             # Get model and chisq

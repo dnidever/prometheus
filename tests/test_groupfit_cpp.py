@@ -62,7 +62,8 @@ def test_missing_group_extension_uses_python(monkeypatch):
     assert groupfit_cpp.assemble(None, None, None, model=True, jacobian=True) is None
 
 
-def test_end_to_end_blended_fit(monkeypatch):
+@pytest.mark.parametrize("method,recenter", [("qr", True), ("htcen", True), ("htcen", False)])
+def test_end_to_end_blended_fit(monkeypatch, method, recenter):
     psf = models.PSFGaussian([1.2, 1.4, 0.1], npix=17)
     y, x = np.mgrid[:32, :32]
     data = 30. + psf(x, y, [100., 15.1, 14.8]) + psf(x, y, [70., 18.3, 14.2])
@@ -71,12 +72,60 @@ def test_end_to_end_blended_fit(monkeypatch):
 
     def fit():
         image = CCDData(data.copy(), error=np.ones_like(data))
-        return groupfit.fit(psf, image, cat.copy(), fitradius=5, nofreeze=True)
+        return groupfit.fit(
+            psf, image, cat.copy(), method=method, recenter=recenter,
+            fitradius=5, nofreeze=True,
+        )
 
     actual, actual_model, actual_sky = fit()
     monkeypatch.setattr(groupfit_cpp, "assemble", lambda *args, **kwargs: None)
+    monkeypatch.setattr(groupfit_cpp, "line_search_costs", None)
     expected, expected_model, expected_sky = fit()
     for column in ("amp", "x", "y", "sky", "chisq"):
         np.testing.assert_allclose(actual[column], expected[column], atol=1e-9)
     np.testing.assert_allclose(actual_model.data, expected_model.data, atol=1e-9)
     np.testing.assert_allclose(actual_sky, expected_sky, atol=1e-9)
+    if not recenter:
+        np.testing.assert_array_equal(actual["x"], cat["x"])
+        np.testing.assert_array_equal(actual["y"], cat["y"])
+
+
+@pytest.mark.parametrize("trim", [False, True])
+@pytest.mark.parametrize("binned", [False, True])
+def test_amplitude_fit_with_frozen_stars_and_amplitudes(monkeypatch, trim, binned):
+    psf = models.PSFGaussian([1.2, 1.4, 0.1], npix=15, binned=binned)
+    cat = Table({"amp": [100., 60., 20.], "x": [1.2, 14.3, 16.1],
+                 "y": [4.1, 12.2, 13.2]})
+    data = np.full((24, 24), 25.)
+    fitter = groupfit.GroupFitter(
+        psf, CCDData(data, error=np.ones_like(data)), cat, fitradius=4
+    )
+    fitter.freezepars[:3] = True
+    fitter.freezestars[0] = True
+    fitter.freezepars[3] = True
+    # Fully frozen stars have already been removed from the residual image.
+    fitter.pars[-1] = 2.5
+    fitter.resflatten[:] = fitter.skyflatten + fitter.pars[-1]
+    for star, amplitude in [(1, 60.), (2, 45.)]:
+        pars = fitter.starpars[star].copy()
+        pars[0] = amplitude
+        pixels = fitter.invindexlist[star]
+        fitter.resflatten[pixels] += psf(fitter.xlist[star], fitter.ylist[star], pars)
+
+    native = fitter.ampfit(trim=trim)
+    monkeypatch.setattr(groupfit_cpp, "group_model_jacobian", None)
+    np.testing.assert_allclose(native, fitter.ampfit(trim=trim), atol=1e-10)
+    np.testing.assert_allclose(native, [60., 45.], atol=1e-10)
+    np.testing.assert_array_equal(fitter.staramp, [100., 60., 20.])
+
+
+def test_native_line_search_costs_match_numpy():
+    rng = np.random.default_rng(12)
+    flux, first, midpoint, last = rng.normal(size=(4, 500))
+    weights = rng.uniform(0.1, 2, size=500)
+    expected = [np.sum((flux - trial)**2 * weights)
+                for trial in (first, midpoint, last)]
+    np.testing.assert_allclose(
+        groupfit_cpp.line_search_costs(flux, weights, first, midpoint, last),
+        expected, rtol=1e-13,
+    )

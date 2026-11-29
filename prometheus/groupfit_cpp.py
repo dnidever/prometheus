@@ -5,9 +5,10 @@ from functools import lru_cache
 from . import models
 
 try:
-    from ._models_cpp import group_model_jacobian
+    from ._models_cpp import group_model_jacobian, line_search_costs
 except ImportError:
     group_model_jacobian = None
+    line_search_costs = None
 
 
 @lru_cache(maxsize=1)
@@ -22,8 +23,8 @@ def _psf_types():
     }
 
 
-def assemble(fitter, parameters, stars, *, model, jacobian):
-    """Return the stellar model, Jacobian, and used-pixel mask if supported."""
+def assemble(fitter, parameters, stars, *, model=False, jacobian=False, amplitude_design=False):
+    """Assemble analytic group models, Jacobians, or a sparse amplitude design."""
     if group_model_jacobian is None:
         return None
     psf = fitter.psf
@@ -34,5 +35,5 @@ def assemble(fitter, parameters, stars, *, model, jacobian):
     return group_model_jacobian(
         fitter.x, fitter.y, fitter.invindexlist, stars, parameters,
         psf_type, psf.params, psf.radius, 4 if psf.binned is True else 1,
-        model, jacobian,
+        model, jacobian, amplitude_design,
     )
