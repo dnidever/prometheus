@@ -31,8 +31,9 @@ the standalone detection and aperture routines.
 Attribution
 -----------
     
-.. image:: https://zenodo.org/badge/363221788.svg
-   :target: https://zenodo.org/badge/latestdoi/363221788
+.. image:: https://zenodo.org/badge/DOI/10.5281/zenodo.5639516.svg
+   :alt: Zenodo DOI 10.5281/zenodo.5639516
+   :target: https://doi.org/10.5281/zenodo.5639516
     
 Documentation
 -------------
