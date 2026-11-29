@@ -2,7 +2,7 @@ Prometheus
 ==========
 
 .. image:: _static/prometheus-logo.png
-   :alt: Prometheus logo, a star cut into a flame
+   :alt: Prometheus logo, a white star inside a flame
    :width: 150px
 
 Prometheus is a point spread function (PSF) photometry package that implements

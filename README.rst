@@ -3,7 +3,7 @@ Prometheus
 ==========
 
 .. image:: https://raw.githubusercontent.com/dnidever/prometheus/main/docs/_static/prometheus-logo.png
-   :alt: Prometheus logo, a star cut into a flame
+   :alt: Prometheus logo, a white star inside a flame
    :width: 150px
    :align: center
 
