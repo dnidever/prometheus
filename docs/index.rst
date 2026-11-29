@@ -1,6 +1,11 @@
 Prometheus
 ==========
 
+.. image:: _static/prometheus-logo.png
+   :alt: Prometheus logo, a star cut into a flame
+   :width: 150px
+   :align: center
+
 Prometheus is a point spread function (PSF) photometry package that implements
 many of the standard practices in Peter Stetson's DAOPHOT package.
 

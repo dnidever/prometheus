@@ -2,6 +2,11 @@
 Prometheus
 ==========
 
+.. image:: https://raw.githubusercontent.com/dnidever/prometheus/main/docs/_static/prometheus-logo.png
+   :alt: Prometheus logo, a star cut into a flame
+   :width: 150px
+   :align: center
+
 PSF photometry package.
 
 Authors
