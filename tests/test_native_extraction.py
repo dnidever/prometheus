@@ -101,3 +101,39 @@ def test_native_deblend_merges_low_prominence_peak():
                                deblend_sigma=2, fwhm=None)
     assert len(catalog) == 1
     assert catalog["flags"][0] == 0
+
+
+def test_native_backends_are_the_defaults(monkeypatch):
+    from astropy.table import Table
+    from prometheus import aperture, groupfit, models
+
+    def unexpected_sep():
+        pytest.fail("Default photometry must not load SEP")
+
+    for module in (sky, detection, aperture, groupfit):
+        monkeypatch.setattr(module, "_require_sep", unexpected_sep)
+
+    y, x = np.mgrid[:40, :40]
+    data = 23. + 90 * np.exp(-((x-10.2)**2 + (y-19.3)**2) / 4)
+    mask = x > 15
+    data[mask] += 1e5
+    image = CCDData(data, error=np.ones_like(data), mask=mask, gain=1)
+    assert np.median(image.sky) == pytest.approx(23., abs=0.04)
+    catalog = detection.detect(image, nsigma=3)
+    assert len(catalog) == 1
+    phot = aperture.aperphot(image, catalog)
+    assert phot["area_aper1"][0] > 20
+
+    psf = models.PSFGaussian([np.sqrt(2), np.sqrt(2), 0.], npix=15)
+    stars = Table({"x": [10.2], "y": [19.3], "amp": [90.]})
+    fitter = groupfit.GroupFitter(psf, image, stars, fitradius=4)
+    assert np.median(fitter.skyim) == pytest.approx(23., abs=0.04)
+
+
+def test_ccddata_preserves_selected_sky_estimator():
+    def constant_sky(image):
+        return np.full(image.shape, 40.)
+
+    image = CCDData(np.ones((8, 9)), skyfunc=constant_sky)
+    for view in (image, image.copy(), image[1:7, 2:6]):
+        np.testing.assert_array_equal(view.sky, np.full(view.shape, 40.))

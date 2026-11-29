@@ -25,12 +25,12 @@ import copy
 import logging
 import time
 import matplotlib
-import sep
 from photutils.aperture import CircularAnnulus
 from astropy.stats import sigma_clipped_stats
 from . import leastsquares as lsq,utils
 from .ccddata import CCDData,BoundingBox
 from . import groupfit_cpp
+from .sky import _native_background, _require_sep
 
 # Fit a PSF model to multiple stars in an image
 
@@ -237,16 +237,22 @@ class GroupFitter(object):
         """ Set starycen values."""
         self.pars[2::3] = val
     
-    def sky(self,method='sep',rin=None,rout=None):
+    def sky(self,method='native',rin=None,rout=None):
         """ (Re)calculate the sky."""
         # Remove the current best-fit model
         resid = self.image.data-self.modelim  # remove model
-        # SEP smoothly varying background
-        if method=='sep':
-            bw = np.maximum(int(self.nx/10),64)
-            bh = np.maximum(int(self.ny/10),64)
-            bkg = sep.Background(resid, mask=None, bw=bw, bh=bh, fw=3, fh=3)
-            self.skyim = bkg.back()
+        if method in ('native', 'sep'):
+            bw = max(self.nx // 10, 64)
+            bh = max(self.ny // 10, 64)
+            if method == 'native':
+                self.skyim = _native_background(resid, self.image.mask, (bw, bh))
+            else:
+                mask = self.image.mask
+                if mask is not None:
+                    mask = self.image.sepready(mask)
+                self.skyim = _require_sep().Background(
+                    self.image.sepready(resid), mask=mask, bw=bw, bh=bh, fw=3, fh=3,
+                ).back()
             # Calculate sky value for each star
             #  use center position
             self.starsky[:] = self.skyim[np.round(self.starycen).astype(int),np.round(self.starxcen).astype(int)]

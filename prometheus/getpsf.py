@@ -26,7 +26,6 @@ import copy
 import logging
 import time
 import matplotlib
-import sep
 from . import leastsquares as lsq,models,utils
 from . import groupfit_cpp
 from .ccddata import CCDData

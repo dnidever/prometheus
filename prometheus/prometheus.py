@@ -19,7 +19,7 @@ import time
 from dlnpyutils import utils as dln
 from . import detection, aperture, models, getpsf, allfit, utils
 from .ccddata import CCDData
-from .sky import nativesky
+from .sky import sepsky
 try:
     import __builtin__ as builtins # Python 2
 except ImportError:
@@ -27,7 +27,7 @@ except ImportError:
 
     
 # run PSF fitting on an image
-def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthresh=5,
+def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
         timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False):
@@ -44,7 +44,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
     detmethod : string, optional
       Detection method. The options are "sep", "native", "dao" and "iraf".
       "native" also selects native background and aperture measurements for
-      the detection images. Default is "sep".
+      the detection images. Default is "native".
     native_deblend : bool, optional
        Split touching sources when using the native detector. Default is False.
     iterdet : boolean, optional
@@ -127,7 +127,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         print('Image shape ',image.shape)
     
     residim = image.copy()
-    native_detection = str(detmethod).lower() == 'native'
+    sep_detection = str(detmethod).lower() == 'sep'
 
     # Processing steps
     #-----------------
@@ -140,12 +140,12 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         #-------------
         if verbose:
             print('Step 1: Detection')
-        if native_detection:
-            residim._skyfunc = nativesky
+        if sep_detection:
+            residim._skyfunc = sepsky
             residim._sky = None
         objects = detection.detect(residim,method=detmethod,
                                    nsigma=ndetsigma,verbose=verbose,native_deblend=native_deblend)
-        if native_detection and len(objects) == 0:
+        if len(objects) == 0:
             if niter == 0:
                 return None, None, None, None
             break
@@ -157,7 +157,7 @@ def run(image,psfname='gaussian',detmethod='sep',iterdet=0,ndetsigma=1.5,snrthre
         #-----------------------
         if verbose:
             print('Step 2: Aperture photometry')    
-        objects = aperture.aperphot(residim, objects, method="native" if native_detection else "sep")
+        objects = aperture.aperphot(residim, objects, method="sep" if sep_detection else "native")
         nobjects = len(objects)
         # Bright and faint limit, use 5th and 95th percentile
         if niter==0:

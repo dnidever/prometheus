@@ -25,7 +25,7 @@ import time
 import matplotlib
 from .ccddata import BoundingBox,CCDData
 from matplotlib.patches import Ellipse
-import sep
+from .sky import _require_sep
 
 def circaperphot(im,positions,rap=[5.0],rbin=None,rbout=None):
     """
@@ -223,7 +223,7 @@ def aperphot(image, objects, aper=(3,), gain=None, mag_zeropoint=25.0, *,
     mag_zeropoint : float
        The magnitude zero-point to use. Default is 25.
     method : {"sep", "native"}, optional
-       Aperture backend. Defaults to "native" when robust=True, else "sep".
+       Aperture backend. Default is "native".
     robust : bool, optional
        Append contamination-aware fluxes based on sector medians.
        See native_aperphot for annulus controls and flags.
@@ -242,7 +242,7 @@ def aperphot(image, objects, aper=(3,), gain=None, mag_zeropoint=25.0, *,
     """
 
     if method is None:
-        method = "native" if robust else "sep"
+        method = "native"
     if method == "native":
         return native_aperphot(
             image, objects, aper, gain, mag_zeropoint, robust=robust,
@@ -256,6 +256,8 @@ def aperphot(image, objects, aper=(3,), gain=None, mag_zeropoint=25.0, *,
 
     if isinstance(image,CCDData) is False:
         raise ValueError("Image must be a CCDData object")
+
+    sep = _require_sep()
 
     # Get C-continuous data
     data,error,mask,sky = image.ccont

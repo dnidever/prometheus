@@ -13,7 +13,6 @@ dependencies = [
   "scipy",
   "dlnpyutils",
   "matplotlib",
-  "sep",
   "extension_helpers",
   "photutils",
   "scikit-image",
@@ -38,6 +37,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
+sep = ["sep"]
 test = ["pytest", "pytest-astropy"]
 gui = ["PyQt5"]
 cli = [

@@ -23,10 +23,9 @@ import logging
 import time
 import matplotlib
 from .ccddata import BoundingBox,CCDData
-from .sky import nativesky
+from .sky import nativesky, _require_sep
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
-import sep
 from photutils.detection import DAOStarFinder,IRAFStarFinder
 from skimage.feature import peak_local_max
     
@@ -189,7 +188,7 @@ def sepdetect(image,nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
 
     # Get C-continuous data
     data,error,mask,sky = image.ccont
-    out = sep.extract(data-sky, nsigma, filter_kernel=kernel,minarea=minarea,
+    out = _require_sep().extract(data-sky, nsigma, filter_kernel=kernel,minarea=minarea,
                       clean=False,mask=mask, err=error,
                       maskthresh=maskthresh,deblend_nthresh=deblend_nthresh,
                       deblend_cont=deblend_cont,filter_type='conv',
@@ -331,7 +330,7 @@ def peaks(image,nsigma=1.5,thresh=None):
     objects['nthresh'] = nthresh[gd]
     return objects
     
-def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
+def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
            deblend_cont=0.000015,kernel=None,maskthresh=0.0,verbose=False,
            segmentation_map=False, *, native_deblend=False, deblend_sigma=2.0):
     """
@@ -342,7 +341,7 @@ def detect(image,method='sep',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
     image : CCDData object
        The image to detect sources in.
     method : str, optional
-       Method to use.  Options are sep, native, dao, and iraf.  Default is sep.
+       Method to use.  Options are sep, native, dao, and iraf.  Default is native.
     nsigma : float, optional
        Detection threshold in number of sigma.  Default is 1.5.
     fwhm : float, optional

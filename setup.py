@@ -24,7 +24,7 @@ setup(name="prometheus",
       ],
       cmdclass={"build_ext": build_ext},
       scripts=['bin/prometheus'],
-      requires=['numpy','astropy(>=4.0)','scipy','dlnpyutils','sep','extension_helpers',
+      requires=['numpy','astropy(>=4.0)','scipy','dlnpyutils','extension_helpers',
                 'photutils','skimage','dill'],
 #      include_package_data=True,
 )

@@ -33,7 +33,10 @@ You can also write a CCDData object to file.  This saves the flux, error, mask a
 
 	image.write('outfile.fits')
         
-CCDData objects have a ``sky`` image property.  This can be set manually, but is calculated directly from the image using ``sep`` (Python and C library for Source Extraction and Photometry) package.
+CCDData objects have a ``sky`` image property. It can be set manually or
+estimated from the image with Prometheus's native, mask-aware background
+estimator. To select the optional SEP estimator for an individual image, pass
+``skyfunc=prometheus.sky.sepsky`` when constructing it.
 
 It also has a bounding box property (``bbox``) using the photutil ``BoundingBox`` class.  This can be useful when you take a slice of an image because it will remember what the original coordinates were.
 
@@ -155,7 +158,9 @@ The Important Modules
 
 * :mod:`~prometheus.ccddata` contains the `~prometheus.ccddata.CCDData` object used for images.
 * :mod:`~prometheus.models` contains the various PSF models.
-* :mod:`~prometheus.detection` can be used to detect sources using ``sep`` or ``photutils``.
+* :mod:`~prometheus.detection` uses the native detector by default. Set
+  ``native_deblend=True`` to split touching detections at significant peaks.
+  The optional SEP and Photutils detectors remain available explicitly.
 * :mod:`~prometheus.aperture` measures aperture photometry.
 * :mod:`~prometheus.getpsf` is used to fit the PSF for an image. 
 * :mod:`~prometheus.groupfit` can be used to fit a group of overlapping data.

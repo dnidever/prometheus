@@ -16,6 +16,11 @@ To install the latest version::
 
     pip install git+https://github.com/dnidever/prometheus
 
+Native sky estimation, source detection, and aperture photometry are the
+defaults. Install the optional ``sep`` extra to use the comparison backend,
+then select ``detmethod="sep"`` in ``prometheus.run`` or ``method="sep"`` in
+the standalone detection and aperture routines.
+
 Attribution
 -----------
     

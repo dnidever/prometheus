@@ -1,5 +1,4 @@
 photutils
-sep
 scikit-image
 dlnpyutils
 scipy
