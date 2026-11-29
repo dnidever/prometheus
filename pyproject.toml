@@ -13,6 +13,7 @@ dependencies = [
   "scipy",
   "dlnpyutils",
   "matplotlib",
+  "pandas",
   "extension_helpers",
   "photutils",
   "scikit-image",

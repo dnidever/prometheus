@@ -6,3 +6,4 @@ astropy
 matplotlib
 numpy
 dill
+pandas
