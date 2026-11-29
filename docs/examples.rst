@@ -23,3 +23,13 @@ You can also run |Prometheus| directly from Python.  The :mod:`~prometheus.prome
 
     from prometheus import prometheus
     catalog, model, sky, psf = prometheus.run("image.fits", psfname="gaussian", verbose=True)
+
+Step-by-step tutorial
+=====================
+
+.. toctree::
+   :maxdepth: 1
+
+   tutorial/extraction
+   tutorial/measurements
+   tutorial/psf
