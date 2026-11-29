@@ -60,3 +60,48 @@ def test_robust_psf_can_fit_binned_moffat():
         initial, image, catalog, fitradius=6.0, robust=True,
     )
     np.testing.assert_allclose(parameters, truth.params, atol=0.006)
+
+
+def test_getpsf_uses_aligned_stack_to_seed_robust_fit(monkeypatch):
+    truth = models.PSFGaussian([1.85, 1.30, 0.3], npix=19)
+    initial = models.PSFGaussian([0.9, 0.65, 0.0], npix=19)
+    y, x = np.mgrid[:76, :78]
+    stars = [(140., 18.2, 18.4), (230., 48.1, 20.7), (150., 21.3, 48.25),
+             (190., 49.45, 50.2)]
+    data = np.full(x.shape, 12.)
+    mask = np.zeros_like(data, dtype=bool)
+    for amp, xc, yc in stars:
+        data += truth(x, y, [amp, xc, yc])
+    for _, xc, yc in stars[:2]:
+        iy, ix = round(yc), round(xc) + 1
+        data[iy, ix] = 1e6
+        mask[iy, ix] = True
+    image = CCDData(data, error=np.ones_like(data), sky=np.full_like(data, 12.), mask=mask)
+    catalog = Table(rows=stars, names=("amp", "x", "y"))
+    seeds = []
+    fitpsf = getpsf.fitpsf
+
+    def record_seed(psf, *args, **kwargs):
+        seeds.append(psf.params.copy())
+        return fitpsf(psf, *args, **kwargs)
+
+    monkeypatch.setattr(getpsf, "fitpsf", record_seed)
+    _, final, _, _ = getpsf.getpsf(initial, image, catalog, fitradius=6, robust=True)
+
+    assert len(seeds) == 1
+    np.testing.assert_allclose(seeds[0], truth.params, atol=0.23)
+    np.testing.assert_allclose(final, truth.params, atol=0.008)
+
+
+def test_mask_aware_starcube_excludes_pixels_affected_by_invalid_input():
+    data = np.ones((15, 15))
+    mask = np.zeros_like(data, dtype=bool)
+    data[7, 8] = 1e8
+    mask[7, 8] = True
+    image = CCDData(data, sky=np.zeros_like(data), mask=mask)
+    cat = Table({"amp": [1.], "x": [7.3], "y": [7.4]})
+
+    cube = getpsf.starcube(cat, image, npix=7, mask_aware=True)
+    assert np.isnan(cube[3, 3, 0])
+    assert np.count_nonzero(np.isfinite(cube)) > 20
+    np.testing.assert_allclose(cube[np.isfinite(cube)], 1.0)
