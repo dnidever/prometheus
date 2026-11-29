@@ -101,6 +101,18 @@ prometheus.utils module
    :show-inheritance:
 
 
+prometheus.forced module
+------------------------
+
+.. automodule:: prometheus.forced
+   :members:
+
+prometheus.morphology module
+----------------------------
+
+.. automodule:: prometheus.morphology
+   :members:
+
 Module contents
 ---------------
 

@@ -51,7 +51,7 @@ include = ["prometheus", "prometheus.*"]
 
 [project.urls]
 #Homepage = "https://example.com"
-Documentation = "https://prometheus.readthedocs.org"
+Documentation = "https://theprometheus.readthedocs.io/en/latest/"
 Repository = "https://github.com/dnidever/prometheus"
 #Issues = "https://github.com/dnidever/prometheus/issues"
 #Changelog = "https://github.com/me/spam/blob/master/CHANGELOG.md"

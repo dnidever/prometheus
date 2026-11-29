@@ -33,9 +33,9 @@ Documentation
 -------------
 
 .. image:: https://readthedocs.org/projects/theprometheus/badge/?version=latest
-        :target: http://theprometheus.readthedocs.io/
+        :target: https://theprometheus.readthedocs.io/en/latest/
 
-See `the documentation <http://theprometheus.readthedocs.io>`_ for information on how
+See `the documentation <https://theprometheus.readthedocs.io/en/latest/>`_ for information on how
 to install and use Prometheus.
 
 License

@@ -11,8 +11,8 @@ Install the distribution from PyPI and import it as ``prometheus``:
 
     python -m pip install theprometheus
 
-For releases with binary wheels, pip selects the appropriate compiled extension
-automatically. The release matrix covers CPython 3.9 through 3.14 on glibc
+For releases with binary wheels, pip automatically selects a wheel containing
+the compiled C++ extension. The release matrix covers CPython 3.9 through 3.14 on glibc
 Linux (x86-64 and AArch64), macOS (Intel and Apple Silicon), and 64-bit
 Windows (x86-64). Other platforms may need to build from source.
 

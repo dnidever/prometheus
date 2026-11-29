@@ -1,8 +1,3 @@
-.. prometheus documentation master file, created by
-   sphinx-quickstart on Tue Feb 16 13:03:42 2021.
-   You can adapt this file completely to your liking, but it should at least
-   contain the root `toctree` directive.
-
 **********
 Prometheus
 **********
@@ -17,6 +12,7 @@ in Peter Stetson's DAOPHOT package.
 
    install
    gettingstarted
+   photometry
    modules
    
 
@@ -36,33 +32,10 @@ Examples
     examples
 
 
-prometheus
-==========
-Here are the various input arguments for command-line script ``prometheus``::
+Command line
+============
 
-  usage: prometheus [-h] [-p PSF] [--outfile OUTFILE] [-d OUTDIR] [-l]
-                    [--fitradius FITRADIUS] [--norecenter] [-r]
-                    [--verbose VERBOSE] [-t]
-                    files [files ...]
-
-  Run Prometheus on an image
-
-  positional arguments:
-    files                 Images FITS files or list
-
-  optional arguments:
-    -h, --help            show this help message and exit
-    -p PSF, --psf PSF     PSF model type
-    --outfile OUTFILE     Output filename
-    -d OUTDIR, --outdir OUTDIR
-                          Output directory
-    -l, --list            Input is a list of FITS files
-    --fitradius FITRADIUS
-                          Fitting radius. Default is PSF FWHM.
-    --norecenter          Do not fit the x/y centroid positions when PSF fitting
-    -r, --reject          Reject high RMS PSF stars.
-    --verbose VERBOSE     Verbose output
-    -t, --timestamp       Add timestamp to Verbose output
+Run ``prometheus --help`` for the options available in your installed version.
 
 *****
 Index
