@@ -45,7 +45,7 @@ def _native_psf_type(psf):
     return groupfit_cpp._psf_types().get(type(psf))
 
 
-def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False):
+def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False,aligned_radius=None):
     """
     Produce a cube of cutouts of stars.
 
@@ -61,6 +61,9 @@ def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False):
             Default is np.nan.
     mask_aware : bool, optional
        Exclude masked and nonfinite input pixels from the aligned stamp.
+    aligned_radius : int, optional
+       Limit output coordinates to this distance along each axis, preserving
+       the original stamp and interpolation on the input side.
 
     Returns
     -------
@@ -77,11 +80,13 @@ def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False):
     # Get the residuals data
     nstars = len(cat)
     nhpix = npix//2
-    cube = np.full((npix,npix,nstars), fillvalue, dtype=float)
-    xx,yy = np.meshgrid(np.arange(npix)-nhpix,np.arange(npix)-nhpix)
-    rr = np.sqrt(xx**2+yy**2)        
-    x = xx[0,:]
-    y = yy[:,0]
+    offsets = np.arange(npix) - nhpix
+    if aligned_radius is not None:
+        if aligned_radius < 0:
+            raise ValueError("Aligned radius cannot be negative")
+        offsets = offsets[np.abs(offsets) <= aligned_radius]
+    cube = np.full((offsets.size, offsets.size, nstars), fillvalue, dtype=float)
+    grid = None
     for i in range(nstars):
         xcen = cat['x'][i]            
         ycen = cat['y'][i]
@@ -106,8 +111,10 @@ def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False):
                 amp = np.max(flux[valid])
             if not np.isfinite(amp) or amp <= 0:
                 continue
-            pixels = np.array([yy + (ycen - bbox.iymin), xx + (xcen - bbox.ixmin)])
             if not np.all(valid) or min(flux.shape) < 4:
+                if grid is None:
+                    grid = np.array(np.meshgrid(offsets, offsets, indexing="ij"))
+                pixels = grid + np.array([ycen - bbox.iymin, xcen - bbox.ixmin])[:, None, None]
                 # Require every contributing bilinear pixel to be valid.
                 coverage = map_coordinates(valid.astype(float), pixels, order=1, prefilter=False)
                 aligned = map_coordinates(
@@ -115,24 +122,16 @@ def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False):
                 )
                 cube[:,:,i] = np.where(coverage >= 1 - 1e-12, aligned, fillvalue)
                 continue
-            xim, yim = np.meshgrid(
-                np.arange(bbox.ixmin, bbox.ixmax), np.arange(bbox.iymin, bbox.iymax),
-            )
+            input_x = np.arange(bbox.ixmin, bbox.ixmax)
+            input_y = np.arange(bbox.iymin, bbox.iymax)
         else:
             im = image[bbox.slices]
-            xim,yim = np.meshgrid(im.x,im.y)
-        xim = xim.astype(float)-xcen
-        yim = yim.astype(float)-ycen
-        # We need to interpolate this onto the grid
-        f = RectBivariateSpline(yim[:,0],xim[0,:],flux/amp)
-        im2 = np.full((npix,npix), fillvalue, dtype=float)
-        xcover = (x>=bbox.ixmin-xcen) & (x<=bbox.ixmax-1-xcen)
-        xmin,xmax = dln.minmax(np.where(xcover)[0])
-        ycover = (y>=bbox.iymin-ycen) & (y<=bbox.iymax-1-ycen)
-        ymin,ymax = dln.minmax(np.where(ycover)[0])            
-        im2[ymin:ymax+1,xmin:xmax+1] = f(y[ycover],x[xcover],grid=True)
-        # Stuff it into 3D array
-        cube[:,:,i] = im2
+            input_x, input_y = im.x, im.y
+        f = RectBivariateSpline(input_y.astype(float) - ycen,
+                                input_x.astype(float) - xcen, flux / amp)
+        xcover = (offsets >= bbox.ixmin - xcen) & (offsets <= bbox.ixmax - 1 - xcen)
+        ycover = (offsets >= bbox.iymin - ycen) & (offsets <= bbox.iymax - 1 - ycen)
+        cube[:,:,i][np.ix_(ycover, xcover)] = f(offsets[ycover], offsets[xcover], grid=True)
     return cube
 
 def mkempirical(cube,order=0,coords=None,shape=None,rect=False,lookup=False):
@@ -1070,14 +1069,15 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
     
 def _robust_stack_seed(psf, image, catalog, fitradius, maxiter, minpercdiff):
     """Fit an analytic starting shape to a median stack of aligned stamps."""
-    cube = starcube(catalog, image, npix=psf.npix, mask_aware=True)
+    radius = min(max(fitradius, 3.0), psf.npix // 2)
+    cube = starcube(catalog, image, npix=psf.npix, mask_aware=True,
+                    aligned_radius=int(np.ceil(radius)))
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", message="All-NaN slice encountered", category=RuntimeWarning)
         stack = np.nanmedian(cube, axis=2)
     valid = np.isfinite(stack)
-    center = psf.npix // 2
-    y, x = np.ogrid[:psf.npix, :psf.npix]
-    radius = min(max(fitradius, 3.0), center)
+    center = stack.shape[0] // 2
+    y, x = np.ogrid[:stack.shape[0], :stack.shape[1]]
     fit_pixels = valid & ((x - center)**2 + (y - center)**2 <= radius**2)
     if np.count_nonzero(fit_pixels) <= len(psf.params) + 4:
         return None

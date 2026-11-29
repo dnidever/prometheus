@@ -105,3 +105,16 @@ def test_mask_aware_starcube_excludes_pixels_affected_by_invalid_input():
     assert np.isnan(cube[3, 3, 0])
     assert np.count_nonzero(np.isfinite(cube)) > 20
     np.testing.assert_allclose(cube[np.isfinite(cube)], 1.0)
+
+
+def test_compact_alignment_matches_full_stamps():
+    rng = np.random.default_rng(25)
+    data = rng.normal(25, 3, (43, 46))
+    mask = np.zeros(data.shape, dtype=bool)
+    mask[3, 4] = True
+    image = CCDData(data, sky=np.full_like(data, 25), mask=mask)
+    stars = Table({"x": [3.25, 26.5], "y": [3.1, 23.45], "amp": [100., 140.]})
+
+    full = getpsf.starcube(stars, image, npix=31, mask_aware=True)
+    crop = getpsf.starcube(stars, image, npix=31, mask_aware=True, aligned_radius=5)
+    np.testing.assert_array_equal(crop, full[10:21, 10:21])
