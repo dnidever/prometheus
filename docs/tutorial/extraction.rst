@@ -31,9 +31,9 @@ The native detector smooths the sky-subtracted image with a Gaussian whose
 width is set by ``fwhm``. Set ``filtered_noise=True`` to calibrate the
 threshold against the measured scatter of the filtered image on a
 128-pixel mesh. The pipeline exposes these options as ``detfwhm`` and
-``det_filtered_noise``. Set ``psf_detection="psf"`` in
-:func:`~prometheus.run` to estimate the PSF from a seed detection pass and
-redetect on the input image with a sampled PSF kernel. Use
+``det_filtered_noise``. :func:`~prometheus.run` estimates the PSF from a seed detection
+pass and redetects on the input image with a sampled PSF kernel by default
+when using native detection. Set ``psf_detection=None`` for a single pass. Use
 ``psf_detection="gaussian"`` to use a circular Gaussian of the measured
 FWHM for the second pass. For a spatially varying PSF, the detection
 kernel samples it at the center of the image.

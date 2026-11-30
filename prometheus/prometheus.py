@@ -46,7 +46,7 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
         timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,
-        detfwhm=3.0,det_filtered_noise=False,psf_detection=None):
+        detfwhm=3.0,det_filtered_noise=False,psf_detection="psf"):
     """
     Run PSF photometry on an image.
 
@@ -78,7 +78,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
       Bootstrap the PSF from an initial detection pass at at least 3 sigma
       and detect again on the original image using the learned PSF or a
       Gaussian of the same FWHM. Available with native detection.
-      Default is None, which uses one detection pass before fitting.
+      Default is "psf" for native detection. Set to None to use a single
+      detection pass before fitting. Other detectors use one pass.
     snrthresh : float, optional
        Signal-to-Noise threshold for detections.  Default is 5.
     psfsubnei : boolean, optional
@@ -157,8 +158,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
     sep_detection = str(detmethod).lower() == 'sep'
     if psf_detection not in (None, "psf", "gaussian"):
         raise ValueError('psf_detection must be None, "psf", or "gaussian"')
-    if psf_detection is not None and str(detmethod).lower() != "native":
-        raise ValueError("PSF-based redetection requires the native detector")
+    if str(detmethod).lower() != "native":
+        psf_detection = None
     detection_kernel = None
 
     def detect_and_measure(frame, threshold, kernel, iteration):

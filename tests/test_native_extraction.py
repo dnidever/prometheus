@@ -160,8 +160,9 @@ def test_native_filtered_noise_tracks_noise_across_image():
     assert threshold(calibrated, 191) > 3 * threshold(calibrated, 63)
 
 
-@pytest.mark.parametrize("mode, dimensions", [("psf", 2), ("gaussian", 1)])
-def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, mode, dimensions):
+@pytest.mark.parametrize("options, dimensions", [({}, 2), ({"psf_detection": "gaussian"}, 1),
+                                                  ({"psf_detection": None}, None)])
+def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, options, dimensions):
     from prometheus import allfit, getpsf, run, synth
 
     image = synth.tutorial_star_field()
@@ -185,7 +186,10 @@ def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, mod
     monkeypatch.setattr(detection, "detect", record_detection)
     monkeypatch.setattr(getpsf, "getpsf", record_psf)
     monkeypatch.setattr(allfit, "fit", record_fit)
-    catalog, _, _, _ = run(image, ndetsigma=2.7, npsfpix=15, psfrobust=True, psf_detection=mode)
+    catalog, _, _, _ = run(image, ndetsigma=2.7, npsfpix=15, psfrobust=True, **options)
 
     assert len(catalog) > 180
-    assert events == [("detect", 3.0, None), ("getpsf",), ("detect", 2.7, dimensions), ("fit",)]
+    if dimensions is None:
+        assert events == [("detect", 2.7, None), ("getpsf",), ("fit",)]
+    else:
+        assert events == [("detect", 3.0, None), ("getpsf",), ("detect", 2.7, dimensions), ("fit",)]
