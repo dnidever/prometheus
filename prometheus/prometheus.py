@@ -45,7 +45,7 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
         timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,
-        detfwhm=3.0,det_filtered_noise=False,psf_detection="psf"):
+        detfwhm=3.0,det_filtered_noise=False,psf_detection="psf",fitmethod="sequential"):
     """
     Run PSF photometry on an image.
 
@@ -89,6 +89,9 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
     fitradius: float, optional
        The fitting radius when fitting the PSF to the stars in the image (in pixels).
          By default the PSF FWHM is used.
+    fitmethod : str, optional
+       Catalog fitting method. Default is "sequential", which fits all
+       stars through a shared residual. Use "qr" for grouped fitting.
     npsfpix : int, optional
        The size of the PSF footprint.  Default is 51.
     binned : boolean, optional
@@ -276,7 +279,7 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
                 
         if verbose:
             print('Step 4: Get PSF photometry for all '+str(len(allobjects))+' objects')
-        psfout,model,sky = allfit.fit(psf,image,allobjects,fitradius=fitradius,
+        psfout,model,sky = allfit.fit(psf,image,allobjects,method=fitmethod,fitradius=fitradius,
                                       recenter=recenter,verbose=(verbose>=2))
         
         # Construct residual image

@@ -161,7 +161,7 @@ def test_native_filtered_noise_tracks_noise_across_image():
 
 
 @pytest.mark.parametrize("options, dimensions", [({}, 2), ({"psf_detection": "gaussian"}, 1),
-                                                  ({"psf_detection": None}, None)])
+                                                  ({"psf_detection": None, "fitmethod": "qr"}, None)])
 def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, options, dimensions):
     from prometheus import allfit, getpsf, run, synth
 
@@ -180,7 +180,7 @@ def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, opt
         return original_getpsf(*args, **kwargs)
 
     def record_fit(*args, **kwargs):
-        events.append(("fit",))
+        events.append(("fit", kwargs["method"]))
         return original_fit(*args, **kwargs)
 
     monkeypatch.setattr(detection, "detect", record_detection)
@@ -190,6 +190,6 @@ def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, opt
 
     assert len(catalog) > 180
     if dimensions is None:
-        assert events == [("detect", 2.7, None), ("getpsf",), ("fit",)]
+        assert events == [("detect", 2.7, None), ("getpsf",), ("fit", "qr")]
     else:
-        assert events == [("detect", 3.0, None), ("getpsf",), ("detect", 2.7, dimensions), ("fit",)]
+        assert events == [("detect", 3.0, None), ("getpsf",), ("detect", 2.7, dimensions), ("fit", "sequential")]

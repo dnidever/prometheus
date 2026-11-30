@@ -36,6 +36,8 @@ if __name__ == "__main__":
     parser.add_argument('--psfsubnei', action='store_true', help='Subtract PSF neighbors.')
     parser.add_argument('--psffitradius', type=str, nargs=1, default=None, help='Fitting radius when constructing PSF.  Default is PSF FWHM.')
     parser.add_argument('--fitradius', type=str, nargs=1, default=None, help='Fitting radius of stars in image.  Default is PSF FWHM.')
+    parser.add_argument('--fitmethod', choices=('sequential', 'qr'), default='sequential',
+                        help='Catalog fitting method (default: sequential).')
     parser.add_argument('--npsfpix', type=int, nargs=1, default=51, help='Size of PSF footprint.')
     parser.add_argument('--binned', action='store_true', help='Binned analytical model.')
     parser.add_argument('--lookup', action='store_true', help='Use an empirical lookup table.')
@@ -141,8 +143,8 @@ if __name__ == "__main__":
             out, model, sky, psf = pm.run(image,psfname=psftype,iterdet=iterdet,ndetsigma=ndetsigma,
                                           snrthresh=snrthresh,psfsubnei=psfsubnei,psffitradius=psffitradius,
                                           fitradius=fitradius,npsfpix=npsfpix,binned=binned,lookup=lookup,
-                                          lorder=lorder,psftrim=psftrim,recenter=~norecenter,reject=reject,
-                                          apcorr=apcorr,verbose=verbose)
+                                          lorder=lorder,psftrim=psftrim,recenter=not norecenter,reject=reject,
+                                          apcorr=apcorr,verbose=verbose,fitmethod=args.fitmethod)
                 
             # Save the output
             if inpoutfile!='':
