@@ -16,6 +16,7 @@ many of the standard practices in Peter Stetson's DAOPHOT package.
    gettingstarted
    command-line
    python-pipeline
+   example-images
 
 .. toctree::
    :maxdepth: 1

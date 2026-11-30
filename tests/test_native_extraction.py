@@ -194,3 +194,16 @@ def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, opt
         assert events == [("detect", 2.7, None), ("getpsf",), ("fit", "qr")]
     else:
         assert events == [("detect", 3.0, None), ("getpsf",), ("detect", 2.7, dimensions), ("fit", "sequential")]
+
+
+@pytest.mark.parametrize("name, shape", [("nircam", (768, 768)), ("decam", (4094, 2046))])
+def test_load_example_data(name, shape):
+    from prometheus import load_example
+
+    image = load_example(name)
+    assert image.shape == shape
+    assert image.wcs.has_celestial
+    assert image.mask.dtype == np.dtype(bool)
+    assert np.all(np.isfinite(image.data[~image.mask]))
+    assert np.all(np.isfinite(image.error[~image.mask]))
+    assert np.all(image.error[~image.mask] > 0)

@@ -1,4 +1,4 @@
 include README.rst
-#include prometheus/data/*
+include prometheus/data/*.fits.gz
 
 prune build
