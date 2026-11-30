@@ -13,8 +13,8 @@ estimates the PSF, and fits the sources. Pass a FITS filename or a
 
 The four outputs are the fitted source catalog, the stellar model image,
 the fitted sky map, and the fitted PSF. The pipeline fits the catalog
-sequentially with one shared residual by default. Use ``fitmethod="qr"``
-for grouped fitting, or ``--fitmethod qr`` on the command line. The pipeline
+sequentially with one shared residual by default. Use ``fitmethod="group"``
+for grouped fitting, or ``--fitmethod group`` on the command line. The pipeline
 offers Gaussian, Moffat, Penny, and Gausspow analytic models.
 
 Enable deblending and robust PSF estimation with the following options.

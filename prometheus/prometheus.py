@@ -91,7 +91,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
          By default the PSF FWHM is used.
     fitmethod : str, optional
        Catalog fitting method. Default is "sequential", which fits all
-       stars through a shared residual. Use "qr" for grouped fitting.
+       stars through a shared residual. Use "group" for grouped QR fitting.
+       "qr" is accepted as an alias.
     npsfpix : int, optional
        The size of the PSF footprint.  Default is 51.
     binned : boolean, optional
@@ -162,6 +163,9 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         raise ValueError('psf_detection must be None, "psf", or "gaussian"')
     if str(detmethod).lower() != "native":
         psf_detection = None
+    fitmethod = str(fitmethod).lower()
+    if fitmethod == "group":
+        fitmethod = "qr"
     detection_kernel = None
 
     def detect_and_measure(frame, threshold, kernel, iteration):

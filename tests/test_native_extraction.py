@@ -161,6 +161,7 @@ def test_native_filtered_noise_tracks_noise_across_image():
 
 
 @pytest.mark.parametrize("options, dimensions", [({}, 2), ({"psf_detection": "gaussian"}, 1),
+                                                  ({"psf_detection": None, "fitmethod": "group"}, None),
                                                   ({"psf_detection": None, "fitmethod": "qr"}, None)])
 def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, options, dimensions):
     from prometheus import allfit, getpsf, run, synth
