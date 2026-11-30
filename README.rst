@@ -44,6 +44,12 @@ Documentation
 See `the documentation <https://theprometheus.readthedocs.io/en/latest/>`_ for information on how
 to install and use Prometheus.
 
+Synthetic validation
+--------------------
+
+The `validation suite <validation/README.md>`_ runs the photometry pipeline
+on images with injected fluxes and positions.
+
 License
 -------
 

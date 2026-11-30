@@ -925,7 +925,7 @@ class CCDData(CCD):
         Return a copy of the CCDData object.
         """
         return self.__class__(self, copy=True, error=self._error, gain=self._gain,
-                              rdnoise=self._rdnoise, skyfunc=self._skyfunc)
+                              rdnoise=self._rdnoise, sky=self._sky, skyfunc=self._skyfunc)
 
     def write(self,outfile,overwrite=True):
         """

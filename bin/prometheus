@@ -29,18 +29,28 @@ def first_arg(value):
 if __name__ == "__main__":
     parser = ArgumentParser(description='Run Prometheus on an image')
     parser.add_argument('files', type=str, nargs='+', help='Images FITS files or list.')
-    parser.add_argument('-p','--psf', type=str, nargs=1, default='gaussian', help='PSF model type.')
+    parser.add_argument('-p','--psf', type=str, nargs=1, default='gaussian', help='PSF model type. Use auto to compare Gaussian, Moffat, and Penny.')
     parser.add_argument('--iterdet', type=int, nargs=1, default=0, help='Number of detection iterations.')
     parser.add_argument('--ndetsigma', type=float, nargs=1, default=1.5, help='Number of sigma above background for detection.')
     parser.add_argument('--snrthresh', type=float, nargs=1, default=5, help='Minimum S/N for sources')
     parser.add_argument('--psfsubnei', action='store_true', help='Subtract PSF neighbors.')
-    parser.add_argument('--psffitradius', type=str, nargs=1, default=None, help='Fitting radius when constructing PSF.  Default is PSF FWHM.')
+    parser.add_argument('--psffitradius', type=float, nargs=1, default=None, help='Fitting radius when constructing PSF.  Default is PSF FWHM.')
     parser.add_argument('--fitradius', type=str, nargs=1, default=None, help='Fitting radius of stars in image.  Default is PSF FWHM.')
     parser.add_argument('--fitmethod', choices=('sequential', 'group', 'qr'), default='sequential',
                         help='Catalog fitting method. Default: sequential. The qr alias selects group.')
     parser.add_argument('--npsfpix', type=int, nargs=1, default=51, help='Size of PSF footprint.')
-    parser.add_argument('--binned', action='store_true', help='Binned analytical model.')
-    parser.add_argument('--lookup', action='store_true', help='Use an empirical lookup table.')
+    pixel_options = parser.add_mutually_exclusive_group()
+    pixel_options.add_argument('--binned', action='store_true', help='Integrate the analytic PSF over each pixel.')
+    pixel_options.add_argument('--binned-auto', action='store_const', const='auto', dest='binned',
+                               help='Integrate the analytic PSF when its observed FWHM is at most two pixels.')
+    lookup_options = parser.add_mutually_exclusive_group()
+    lookup_options.add_argument('--lookup', action='store_true', help='Use an empirical lookup table.')
+    lookup_options.add_argument('--lookup-auto', action='store_const', const='auto', dest='lookup',
+                                help='Use a lookup table if it improves the PSF star fits.')
+    parser.add_argument('--lookup-core', type=float,
+                        help='Radius in FWHM for the half-pixel core of a bilinear lookup.')
+    parser.add_argument('--lookup-interpolation', choices=('cubic', 'bilinear'), default='bilinear',
+                        help='Empirical PSF or lookup interpolation. Default: bilinear.')
     parser.add_argument('--lorder', type=int, nargs=1, default=0, help='Order of empirical/lookup spatial variations.')
     parser.add_argument('--psftrim', type=str, nargs=1, default='', help='Trim PSF size to radius where psftrim fraction of flux is removed.')
     parser.add_argument('--norecenter', action='store_true', help='Do not fit the x/y centroid positions when PSF fitting')
@@ -60,7 +70,7 @@ if __name__ == "__main__":
     ndetsigma = first_arg(args.ndetsigma)
     snrthresh = first_arg(args.snrthresh)
     psfsubnei = args.psfsubnei
-    psffitradius = args.psffitradius
+    psffitradius = first_arg(args.psffitradius)
     fitradius = args.fitradius    
     npsfpix = first_arg(args.npsfpix)
     binned = args.binned
@@ -87,8 +97,10 @@ if __name__ == "__main__":
 
 
     # Check PSF type
-    if psftype not in models._models.keys():
-        raise ValueError('PSF type '+str(psftype)+' not supported.  Select '+', '.join(models._models.keys()))
+    psftype = psftype.lower()
+    psf_choices = (*models._models, 'auto')
+    if psftype not in psf_choices:
+        parser.error(f"Unsupported PSF type {psftype!r}. Choose from {', '.join(psf_choices)}.")
     
     # Timestamp requested, set up logger
     if timestamp and verbose:
@@ -144,7 +156,9 @@ if __name__ == "__main__":
                                           snrthresh=snrthresh,psfsubnei=psfsubnei,psffitradius=psffitradius,
                                           fitradius=fitradius,npsfpix=npsfpix,binned=binned,lookup=lookup,
                                           lorder=lorder,psftrim=psftrim,recenter=not norecenter,reject=reject,
-                                          apcorr=apcorr,verbose=verbose,fitmethod=args.fitmethod)
+                                          apcorr=apcorr,verbose=verbose,fitmethod=args.fitmethod,
+                                          lookup_korder=1 if args.lookup_interpolation == "bilinear" else 3,
+                                          lookup_core=args.lookup_core)
                 
             # Save the output
             if inpoutfile!='':

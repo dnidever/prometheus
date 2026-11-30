@@ -1034,8 +1034,9 @@ def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False, sk
     outcat['y_error'] = perror[2::3]
     sky_offsets = np.broadcast_to(pars[-1] if sky_offsets is None else sky_offsets, (nstars,))
     outcat['sky'] = gf.starsky + sky_offsets
-    outcat['flux'] = outcat['amp']*psf.flux()
-    outcat['flux_error'] = outcat['amp_error']*psf.flux()    
+    normalization = psf.flux_scale(outcat['x'], outcat['y'])
+    outcat['flux'] = outcat['amp'] * normalization
+    outcat['flux_error'] = outcat['amp_error'] * normalization
     outcat['mag'] = -2.5*np.log10(np.maximum(outcat['flux'],1e-10))+25.0
     outcat['mag_error'] = (2.5/np.log(10))*outcat['flux_error']/outcat['flux']
     outcat['niter'] = gf.starniter  # what iteration it converged on

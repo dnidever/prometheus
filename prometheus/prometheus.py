@@ -40,12 +40,36 @@ def _psf_detection_kernel(psf, image_shape, mode):
     return np.maximum(psf(x, y, [1.0, xc, yc]), 0.0)
 
 
+def _automatic_pixel_integration(image, stars, detection_fwhm, npix):
+    """Measure the observed core with a quick Gaussian fit to the PSF stars."""
+    seed = models.PSFGaussian(
+        [detection_fwhm / 2.35, 0.9 * detection_fwhm / 2.35, 0.0], npix=npix,
+    )
+    radius = min(max(detection_fwhm, 2.0), seed.radius)
+    width = detection_fwhm
+    source = 'detection'
+    try:
+        fitted, *_ = getpsf.fitpsf(seed, image, stars, fitradius=radius,
+                                  robust=True, maxiter=5)
+        measured = fitted.fwhm()
+        if np.isfinite(measured) and measured > 0:
+            width, source = measured, 'gaussian'
+    except (ValueError, RuntimeError, np.linalg.LinAlgError):
+        # The detection estimate still provides a sampling diagnostic.
+        pass
+
+    integrate = bool(width <= 2.0)
+    return integrate, {'PSFBMOD': 'auto', 'PSFBIN': integrate,
+                       'PSFBFWH': float(width), 'PSFBSRC': source}
+
+
 # run PSF fitting on an image
 def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
         timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,
-        detfwhm=3.0,det_filtered_noise=False,psf_detection="psf",fitmethod="sequential"):
+        detfwhm=3.0,det_filtered_noise=False,psf_detection="psf",fitmethod="sequential",
+        lookup_korder=1,lookup_core=None):
     """
     Run PSF photometry on an image.
 
@@ -55,7 +79,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
       The input image to fit.  This can be the filename or CCDData object.
     psfname : string, optional
       The name of the PSF type to use.  The options are "gaussian", "moffat",
-      "penny" and "gausspow".  Default is "gaussian".
+      "penny", "gausspow", "sersic", "empirical", and "auto". Automatic
+      selection compares Gaussian, Moffat, and Penny. Default is "gaussian".
     detmethod : string, optional
       Detection method. The options are "sep", "native", "dao" and "iraf".
       "native" also selects native background and aperture measurements for
@@ -95,11 +120,19 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
        "qr" is accepted as an alias.
     npsfpix : int, optional
        The size of the PSF footprint.  Default is 51.
-    binned : boolean, optional
-       Use a binned model that integrates the analytical function across a pixel.
-         Default is false.
+    binned : bool or {"auto"}, optional
+       Integrate the analytic PSF over each pixel. With "auto", integrate
+       when the observed Gaussian core is at most two pixels wide.
+       Default is False.
     lookup : boolean, optional
-        Use an empirical lookup table.  Default is False.
+        Use an empirical lookup table. Pass "auto" to assess the residual
+        flux improvement on the PSF stars first. Default is False.
+    lookup_core : float, optional
+        Radius in FWHM for the optional fine core of a constant bilinear
+        lookup. The default is a uniform one-pixel lookup grid.
+    lookup_korder : int, optional
+        Use 1 for bilinear empirical PSF or lookup interpolation in the native sequential
+        fitter, or 3 for cubic spline interpolation. The default is 1.
     lorder : int, optional
        The order of the spatial variations (0=constant, 1=linear).  Default is 0.
     psftrim: float, optional
@@ -135,6 +168,11 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
 
     """
     
+    if not (isinstance(binned, (bool, np.bool_))
+            or (isinstance(binned, str) and binned == 'auto')):
+        raise ValueError('binned must be True, False, or "auto"')
+    pixel_integration = {}
+
     # Set up the logger
     if timestamp and verbose:
         logger = utils.basiclogger()
@@ -233,15 +271,36 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
             # 3c) Construct the PSF iteratively
             #---------------------------------
             # Make the initial PSF slightly elliptical so it's easier to fit the orientation
-            if psfname.lower() != 'empirical':
-                initpsf = models.psfmodel(psfname,[fwhm/2.35,0.9*fwhm/2.35,0.0],binned=binned,npix=npsfpix)
+            model_auto = psfname.lower() == 'auto'
+            seed_name = 'gaussian' if model_auto else psfname
+            if seed_name.lower() != 'empirical':
+                if binned == 'auto':
+                    integrate, pixel_integration = _automatic_pixel_integration(
+                        image, psfobj, fwhm, npsfpix,
+                    )
+                    if verbose:
+                        decision = 'enabled' if integrate else 'skipped'
+                        width = pixel_integration['PSFBFWH']
+                        source = pixel_integration['PSFBSRC']
+                        print(f'Automatic pixel integration {decision} ({source} FWHM {width:.2f} px)')
+                else:
+                    integrate = bool(binned)
+                initpsf = models.psfmodel(seed_name, [fwhm/2.35, 0.9*fwhm/2.35, 0.0],
+                                         binned=integrate, npix=npsfpix)
             else:
-                initpsf = models.psfmodel(psfname,npix=npsfpix,imshape=image.shape,order=lorder)
+                initpsf = models.psfmodel(psfname,npix=npsfpix,imshape=image.shape,order=lorder,
+                                       korder=lookup_korder)
             # run getpsf
             psf,psfpars,psfperror,psfcat = getpsf.getpsf(initpsf,image,psfobj,fitradius=psffitradius,
                                                          lookup=lookup,lorder=lorder,subnei=psfsubnei,
                                                          allcat=objects,reject=reject,verbose=(verbose>=2),
-                                                         robust=psfrobust)
+                                                         robust=psfrobust,lookup_korder=lookup_korder,
+                                                         model_auto=model_auto,lookup_core=lookup_core)
+
+            if model_auto and verbose and verbose < 2:
+                print(getpsf.model_summary(psfcat.meta))
+            if lookup == 'auto' and verbose and verbose < 2:
+                print(getpsf.lookup_summary(psfcat.meta))
 
             # Trim the PSF
             if psftrim is not None:
@@ -321,6 +380,9 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         if verbose:
             print('Step 5: Applying aperture correction')
         outobj,grow,cgrow = aperture.apercorr(psf,image,outobj,psfcat,verbose=verbose)
+
+    outobj.meta.update(psfcat.meta)
+    outobj.meta.update(pixel_integration)
 
     # Add exposure time correction
     exptime = image.header.get('exptime')

@@ -149,3 +149,200 @@ def test_native_median_stack_preserves_missing_pixels():
     stack, _, _ = getpsf.collapse_psf_stack(cube, True)
     assert stack[1, 1] == 3
     assert np.isnan(stack[2, 2])
+
+
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_auto_lookup_measures_residual_flux_on_psf_stars(mismatch):
+    rng = np.random.default_rng(190)
+    shape = (104, 104)
+    y, x = np.indices(shape)
+    gaussian = models.PSFGaussian([1.45, 1.30, 0.3], npix=17)
+    initial = gaussian.copy()
+    image_data = 30. + rng.normal(0., 0.5, shape)
+    rows = []
+    for yc in (18., 41., 64., 87.):
+        for xc in (18., 47., 76.):
+            xc, yc_star = xc + rng.uniform(-0.35, 0.35), yc + rng.uniform(-0.35, 0.35)
+            amp = rng.uniform(1800., 2600.)
+            image_data += gaussian(x, y, [amp, xc, yc_star])
+            if mismatch:
+                image_data += 0.28 * gaussian(x, y, [amp, xc + 2.1, yc_star + 1.0])
+            rows.append((amp, xc, yc_star))
+    mask = np.zeros(shape, dtype=bool)
+    mask[18, 18] = True
+    image_data[18, 18] = 1e7
+    image = CCDData(image_data, error=np.full(shape, 0.5), mask=mask,
+                    sky=np.full(shape, 30.))
+    stars = Table(rows=rows, names=('amp', 'x', 'y'))
+
+    psf, _, _, measured = getpsf.getpsf(initial, image, stars, lookup="auto",
+                                        fitradius=4, robust=True)
+    assert psf.haslookup == mismatch
+    assert measured.meta["PSFLKUSE"] == mismatch
+    assert measured.meta["PSFLKN"] == len(stars)
+    if mismatch:
+        assert psf.lookup._korder == 1
+        assert measured.meta["PSFLKPRE"] - measured.meta["PSFLKPOS"] >= 0.5
+        assert measured.meta["PSFLKFR"] >= 2 / 3
+    else:
+        _, _, _, small = getpsf.getpsf(initial, image, stars[:4], lookup="auto",
+                                       fitradius=4, robust=True)
+        assert small.meta["PSFLKWHY"] == "too few PSF stars"
+
+
+@pytest.mark.parametrize("kind,shape", [
+    ('gaussian', [1.6, 1.2, 0.35]),
+    ('moffat', [2.3, 1.7, 0.4, 1.65]),
+    ('penny', [1.45, 1., 0.7, 0.25, 4.]),
+])
+def test_automatic_analytic_model_selection(kind, shape, monkeypatch):
+    rng = np.random.default_rng(802)
+    y, x = np.indices((128, 128))
+    data = 30. + rng.normal(0, 0.55, x.shape)
+    truth = models.psfmodel(kind, shape, npix=23)
+    stars = []
+    for iy in (20, 48, 76, 104):
+        for ix in (20, 60, 100):
+            xc, yc = [ix, iy] + rng.uniform(-0.4, 0.4, size=2)
+            amp = rng.uniform(3000., 4200.)
+            data += truth(x, y, [amp, xc, yc])
+            stars.append((amp * 0.95, xc + 0.11, yc - 0.08))
+    catalog = Table(rows=stars, names=('amp', 'x', 'y'))
+    image = CCDData(data, error=np.full(x.shape, 0.55), sky=np.full(x.shape, 30.))
+    seed = models.PSFGaussian([1.5, 1.1, 0.3], npix=23)
+    scoring_models = []
+    score = getpsf._score_psf_stars
+
+    def record_scoring(psf, *args):
+        scoring_models.append(type(psf))
+        return score(psf, *args)
+
+    monkeypatch.setattr(getpsf, '_score_psf_stars', record_scoring)
+    model, _, _, measured = getpsf.getpsf(seed, image, catalog, fitradius=7,
+                                           model_auto=True, lookup='auto')
+    assert type(model) is type(truth)
+    assert measured.meta['PSFMOD'] == kind
+    assert measured.meta['PSFMN'] == len(stars)
+    assert {'PSFMGAUS', 'PSFMMOFF', 'PSFMPEN'} <= measured.meta.keys()
+    # Only the separate lookup decision scores the individual stars.
+    assert scoring_models == [type(truth), type(truth)]
+    assert measured.meta['PSFLKMOD'] == 'auto'
+    assert not model.haslookup
+
+    if kind == 'penny':
+        fitpsf = getpsf.fitpsf
+
+        def widen_candidate(psf, *args, **kwargs):
+            result = fitpsf(psf, *args, **kwargs)
+            if type(psf) is models.PSFPenny:
+                result[0].params = [1.45, 1., 0.7, 0.75, 45.]
+            return result
+
+        monkeypatch.setattr(getpsf, 'fitpsf', widen_candidate)
+        model, _, _, measured = getpsf.getpsf(seed, image, catalog, fitradius=7,
+                                               model_auto=True)
+        assert type(model) is models.PSFGaussian
+        assert measured.meta['PSFMREF'] > measured.meta['PSFMGAUS']
+
+
+@pytest.mark.parametrize("kind,code,shape", [
+    ("gaussian", 1, [1.25, 1.5, 0.23]),
+    ("moffat", 2, [2.0, 2.3, 0.16, 2.6]),
+    ("penny", 3, [1.15, 1.55, 0.31, 0.17, 3.8]),
+    ("gausspow", 4, [1.25, 1.5, 0.23, 1., 1.]),
+    ("sersic", 5, [0.78, 1.55, 0.76, 0.21]),
+])
+def test_profiled_analytic_shape_derivatives(kind, code, shape):
+    shape = np.array(shape)
+    psf = models.psfmodel(kind, shape, npix=17, binned=True)
+    y, x = np.indices((11, 11), dtype=float)
+    x, y = x.ravel(), y.ravel()
+    star = [160., 5.27, 4.82]
+    sky = 3.5
+    flux = psf(x, y, star) + sky
+    error = np.ones_like(flux)
+    seeds = np.array([star])
+
+    def profile(parameters, derivatives=False):
+        return getpsf.profile_psf_stars(
+            x, y, flux, error, np.array([0, len(x)]), seeds,
+            code, parameters, psf.radius, 4, 3.0, derivatives=derivatives,
+        )
+
+    residual, fitted, jacobian = profile(shape, derivatives=True)
+    np.testing.assert_allclose(residual, 0., atol=1e-8)
+    np.testing.assert_allclose(fitted[0], [*star, sky], atol=1e-8)
+    numerical = []
+    for step in np.eye(len(shape)) * 1e-5:
+        numerical.append((profile(shape + step)[0] - profile(shape - step)[0]) / 2e-5)
+    np.testing.assert_allclose(jacobian, np.column_stack(numerical), rtol=3e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("robust", [False, True])
+def test_penny_wing_stays_within_psf_star_fit_radius(robust):
+    y, x = np.indices((72, 72))
+    truth = models.PSFPenny([1.2, 1., .2, .28, 9.], npix=21)
+    seed = truth.copy()
+    data = np.full(x.shape, 39.)
+    stars = [(700., 18.3, 18.2), (820., 51.6, 18.1),
+             (760., 18.1, 51.3), (900., 51.4, 51.2)]
+    for star in stars:
+        data += truth(x, y, star)
+    image = CCDData(data, error=np.ones_like(data), sky=np.full_like(data, 39.))
+    catalog = Table(rows=stars, names=('amp', 'x', 'y'))
+
+    fitted, _, _, measured, _ = getpsf.fitpsf(
+        seed, image, catalog, fitradius=3.5, robust=robust,
+    )
+    assert fitted.params[4] <= 3.5
+    assert measured.meta['PSFPWMAX'] == 3.5
+    assert measured.meta['PSFPWCAP'] == (fitted.params[4] >= 0.999 * 3.5)
+    assert seed.params[4] == 9.
+
+
+def test_detector_lookup_fits_original_pixels_with_subpixel_phases_and_mask():
+    rng = np.random.default_rng(81)
+    y, x = np.indices((100, 100))
+    gaussian = models.PSFGaussian([1.25, 1.05, 0.25], npix=13, binned=True)
+    truth = gaussian.copy()
+    j, i = np.indices((13, 13)) - 6
+    correction = 0.16 * np.exp(-((i - 1.7)**2 + (j + 0.8)**2) / 1.6)
+    truth.lookup = models.PSFEmpirical(correction, lookup=True)
+    data = 40. + rng.normal(0, 0.6, x.shape)
+    mask = np.zeros(x.shape, dtype=bool)
+    stars = []
+    for sy in (15, 38, 61, 84):
+        for sx in (15, 38, 61, 84):
+            xc, yc = [sx, sy] + rng.uniform(-0.48, 0.48, 2)
+            amp = rng.uniform(2100., 3500.)
+            stars.append((amp, xc, yc))
+            data += truth(x, y, pars=[amp, xc, yc])
+            mask[sy, sx + 2] = True
+            data[sy, sx + 2] = 1e8
+    image = CCDData(data, error=np.full(x.shape, 0.6), sky=np.full(x.shape, 40.), mask=mask)
+    cat = Table(rows=stars, names=('amp', 'x', 'y'))
+    estimate = getpsf._detector_lookup(gaussian, image, cat)
+    gaussian.lookup = models.PSFEmpirical(estimate, lookup=True)
+    for xc, yc in [(7.3, 9.25), (7.55, 9.1)]:
+        np.testing.assert_allclose(gaussian(x, y, [1., xc, yc]), truth(x, y, [1., xc, yc]),
+                                   atol=0.001)
+
+
+def test_two_resolution_lookup_round_trips_and_tapers(tmp_path):
+    coarse = np.full((13, 13), .04)
+    fine = np.full((13, 13), .10)
+    lookup = models.CoreLookup(coarse, fine, full_radius=2, outer_radius=3)
+    x = np.array([0., 2., 2.5, 3., 3.5])
+    y = np.zeros_like(x)
+    np.testing.assert_allclose(lookup(x, y, [1., 0., 0.]), [.14, .14, .09, .04, .04])
+    _, derivative = lookup(x, y, [2., 0., 0.], deriv=True)
+    assert derivative[1][2] > 0
+
+    psf = models.PSFGaussian([1.2, 1.1, .2], npix=13)
+    psf.lookup = lookup
+    filename = str(tmp_path / 'fine_psf.fits')
+    psf.write(filename)
+    loaded = models.read(filename)
+    assert isinstance(loaded.lookup, models.CoreLookup)
+    np.testing.assert_allclose(loaded(x, y, [3., .13, .2]), psf(x, y, [3., .13, .2]))
+    np.testing.assert_allclose(loaded.flux_scale(.13, .2), psf.flux_scale(.13, .2))

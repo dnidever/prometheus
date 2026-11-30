@@ -207,3 +207,57 @@ def test_load_example_data(name, shape):
     assert np.all(np.isfinite(image.data[~image.mask]))
     assert np.all(np.isfinite(image.error[~image.mask]))
     assert np.all(image.error[~image.mask] > 0)
+
+
+@pytest.mark.parametrize("sigma,expected", [(0.65, True), (1.35, False)])
+def test_automatic_pixel_integration_uses_observed_psf_star_width(sigma, expected):
+    from prometheus import models
+    from prometheus.prometheus import run
+
+    rng = np.random.default_rng(451)
+    y, x = np.indices((176, 176))
+    sky_level = 40.
+    data = rng.normal(sky_level, 1., x.shape)
+    truth = models.PSFGaussian([sigma, sigma, 0.], npix=15, binned=True)
+    for iy in range(17, 161, 16):
+        for ix in range(17, 161, 16):
+            xc, yc = (ix, iy) + rng.uniform(-0.45, 0.45, 2)
+            data += truth(x, y, [np.exp(rng.uniform(np.log(45.), np.log(1200.))), xc, yc])
+
+    image = CCDData(data, error=np.ones_like(data), sky=np.full_like(data, sky_level))
+    catalog, _, _, psf = run(
+        image, psfname='auto', binned='auto', lookup='auto', ndetsigma=3, npsfpix=15,
+    )
+    assert psf.binned is expected
+    assert catalog.meta['PSFBIN'] is expected
+    assert catalog.meta['PSFBMOD'] == 'auto'
+    assert catalog.meta['PSFBSRC'] == 'gaussian'
+    assert (catalog.meta['PSFBFWH'] <= 2.0) == expected
+    assert catalog.meta['PSFMOD'] in ('gaussian', 'moffat', 'penny')
+    assert catalog.meta['PSFLKMOD'] == 'auto'
+
+    explicit, _, _, psf = run(
+        image, binned=not expected, ndetsigma=3, npsfpix=15, psfrobust=True,
+    )
+    assert psf.binned is (not expected)
+    assert 'PSFBIN' not in explicit.meta
+
+
+def test_ccddata_copy_preserves_sky_without_sharing_storage():
+    calls = []
+
+    def estimate(image):
+        calls.append(True)
+        return np.full(image.shape, 99.0)
+
+    original = CCDData(np.ones((5, 7)), sky=np.full((5, 7), 17.0), skyfunc=estimate)
+    copied = original.copy()
+    np.testing.assert_array_equal(copied.sky, original.sky)
+    copied.sky[0, 0] = 21.0
+    assert original.sky[0, 0] == 17.0
+    assert not calls
+
+    lazy = CCDData(np.ones((5, 7)), skyfunc=estimate).copy()
+    assert not calls
+    np.testing.assert_array_equal(lazy.sky, 99.0)
+    assert len(calls) == 1

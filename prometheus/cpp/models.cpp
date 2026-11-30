@@ -1142,7 +1142,7 @@ using LocalVector = std::array<double, 4>;
 py::tuple profile_psf_stars(
     const DoubleArray& x, const DoubleArray& y, const DoubleArray& flux,
     const DoubleArray& error, const IndexArray& offsets, const DoubleArray& seeds,
-    int psf_type, const DoubleArray& shape, double radius, int osamp, double clip) {
+    int psf_type, const DoubleArray& shape, double radius, int osamp, double clip, bool derivatives) {
     const auto count = x.size(), stars = seeds.ndim() == 2 ? seeds.shape(0) : 0;
     if (x.ndim() != 1 || y.ndim() != 1 || flux.ndim() != 1 || error.ndim() != 1 ||
         y.size() != count || flux.size() != count || error.size() != count ||
@@ -1153,6 +1153,13 @@ py::tuple profile_psf_stars(
         !std::isfinite(clip) || clip <= 0) {
         throw py::value_error("Invalid PSF star profiling arguments");
     }
+    const auto nshape = shape.size();
+    constexpr std::array<int, 5> shape_sizes{3, 4, 5, 5, 4};
+    if (nshape != shape_sizes[psf_type - 1]) {
+        throw py::value_error("Incorrect number of PSF shape parameters");
+    }
+    DoubleArray jacobian({derivatives ? count : py::ssize_t{0}, nshape});
+    auto jac_out = jacobian.mutable_unchecked<2>();
     DoubleArray residual(count);
     DoubleArray fitted({stars, py::ssize_t{4}});
     auto* out = residual.mutable_data();
@@ -1174,7 +1181,7 @@ py::tuple profile_psf_stars(
                 const auto p = parse(parameters);
                 for (auto j = begin; j < end; ++j) {
                     const double px = *x.data(j), py = *y.data(j);
-                    std::array<double, 4> values{};
+                    std::array<double, 9> values{};
                     for (int iy = 0; iy < osamp; ++iy) {
                         for (int ix = 0; ix < osamp; ++ix) {
                             evaluate(px + (ix + 0.5) / osamp - 0.5,
@@ -1188,7 +1195,7 @@ py::tuple profile_psf_stars(
                     const double err = *error.data(j);
                     const double z = (*flux.data(j) - values[0] * norm - star[3]) / err;
                     accumulate(j, z, LocalVector{values[1] * norm / err, values[2] * norm / err,
-                                                 values[3] * norm / err, 1.0 / err});
+                                                 values[3] * norm / err, 1.0 / err}, values, norm / err);
                 }
             };
             const auto loss = [clip](double z) {
@@ -1199,7 +1206,7 @@ py::tuple profile_psf_stars(
                 std::array<LocalVector, 4> normal{};
                 LocalVector rhs{}, step{};
                 double cost = 0.0;
-                evaluate_pixels(current, 3, [&](auto, double z, const LocalVector& jac) {
+                evaluate_pixels(current, 3, [&](auto, double z, const LocalVector& jac, const auto&, double) {
                     cost += loss(z);
                     const double weight = std::abs(z) <= clip ? 1.0 : clip / std::abs(z);
                     for (int a = 0; a < 4; ++a) {
@@ -1225,7 +1232,7 @@ py::tuple profile_psf_stars(
                         trial[k] = std::clamp(trial[k], initial(i, k) - 2, initial(i, k) + 2);
                     }
                     double trial_cost = 0.0;
-                    evaluate_pixels(trial, 0, [&](auto, double z, const auto&) { trial_cost += loss(z); });
+                    evaluate_pixels(trial, 0, [&](auto, double z, const auto&, const auto&, double) { trial_cost += loss(z); });
                     if (trial_cost < cost) {
                         for (int k = 0; k < 4; ++k) {
                             const double scale = (k == 1 || k == 2) ? 1.0 : std::max(std::abs(current[k]), 1.0);
@@ -1240,7 +1247,63 @@ py::tuple profile_psf_stars(
                     break;
                 }
             }
-            evaluate_pixels(current, 0, [&](auto j, double z, const auto&) { out[j] = z; });
+            if (!derivatives || end - begin <= 4) {
+                evaluate_pixels(current, 0, [&](auto j, double z, const auto&, const auto&, double) {
+                    out[j] = z;
+                    if (derivatives) {
+                        for (py::ssize_t col = 0; col < nshape; ++col) {
+                            jac_out(j, col) = 0.0;
+                        }
+                    }
+                });
+                return;
+            }
+
+            // Eliminate the fitted amplitude, centroid and sky in the local
+            // Huber-weighted linearization. Columns are returned unweighted
+            // so the outer least-squares solver can apply its own Huber loss.
+            std::array<int, 4> active{};
+            int nactive = 0;
+            if (current[0] > 1e-8) {
+                active[nactive++] = 0;
+            }
+            for (int k = 1; k < 3; ++k) {
+                if (std::abs(current[k] - initial(i, k)) < 2.0 - 1e-8) {
+                    active[nactive++] = k;
+                }
+            }
+            active[nactive++] = 3;
+            std::array<LocalVector, 4> normal{};
+            std::array<LocalVector, 5> cross{};
+            std::vector<LocalVector> local_rows(end - begin);
+            evaluate_pixels(current, 3 + static_cast<int>(nshape),
+                            [&](auto j, double z, const LocalVector& local, const auto& values, double scale) {
+                out[j] = z;
+                local_rows[j - begin] = local;
+                const double weight = std::abs(z) <= clip ? 1.0 : clip / std::abs(z);
+                for (int a = 0; a < nactive; ++a) {
+                    const double weighted = local[active[a]] * weight;
+                    for (int b = 0; b <= a; ++b) {
+                        normal[a][b] += weighted * local[active[b]];
+                    }
+                    for (py::ssize_t col = 0; col < nshape; ++col) {
+                        cross[col][a] += weighted * values[4 + col] * scale;
+                    }
+                }
+                for (py::ssize_t col = 0; col < nshape; ++col) {
+                    jac_out(j, col) = -values[4 + col] * scale;
+                }
+            });
+            for (py::ssize_t col = 0; col < nshape; ++col) {
+                LocalVector coefficients{};
+                if (solve_star_step(normal, cross[col], nactive, coefficients)) {
+                    for (auto j = begin; j < end; ++j) {
+                        for (int a = 0; a < nactive; ++a) {
+                            jac_out(j, col) += local_rows[j - begin][active[a]] * coefficients[a];
+                        }
+                    }
+                }
+            }
         };
         switch (psf_type) {
             case 1: profile(parse_gaussian_parameters, evaluate_gaussian_sample); break;
@@ -1253,7 +1316,112 @@ py::tuple profile_psf_stars(
             diagnostics(i, k) = current[k];
         }
     }
+    if (derivatives) {
+        return py::make_tuple(std::move(residual), std::move(fitted), std::move(jacobian));
+    }
     return py::make_tuple(std::move(residual), std::move(fitted));
+}
+
+double bilinear_sample(const double* data, py::ssize_t ny, py::ssize_t nx,
+                       py::ssize_t nterms, py::ssize_t term, double x, double y);
+
+struct BilinearPsf {
+    const double* data;
+    py::ssize_t ny, nx, terms, image_ny, image_nx;
+    double radius;
+    bool correction;
+    const double* fine = nullptr;
+    py::ssize_t fine_ny = 0, fine_nx = 0;
+    double core_full = 0., core_outer = 0.;
+
+    void add(double x, double y, const double* star, int derivatives, double* result) const {
+        const double dx = x - star[1], dy = y - star[2];
+        if (dx * dx + dy * dy > radius * radius) {
+            return;
+        }
+        std::array<double, 4> coeff{1., 0., 0., 0.};
+        if (terms == 4) {
+            const double rx = 2. * (star[1] - image_nx / 2) / image_nx;
+            const double ry = 2. * (star[2] - image_ny / 2) / image_ny;
+            coeff = {1., rx, ry, rx * ry};
+        }
+        const auto sample = [&](double sx, double sy) {
+            // Match the linear spline's boundary behavior.
+            const double ux = std::clamp(sx + nx / 2, 0., nx - 1.);
+            const double uy = std::clamp(sy + ny / 2, 0., ny - 1.);
+            double sum = 0.;
+            for (py::ssize_t term = 0; term < terms; ++term) {
+                sum += coeff[term] * bilinear_sample(data, ny, nx, terms, term, ux, uy);
+            }
+            if (fine && sx*sx + sy*sy < core_outer*core_outer) {
+                const double distance = std::hypot(sx, sy);
+                const double t = std::clamp((distance - core_full) / (core_outer - core_full), 0., 1.);
+                const double taper = 1. - t*t*(3. - 2.*t);
+                const double fx = std::clamp(2.*sx + fine_nx/2, 0., fine_nx - 1.);
+                const double fy = std::clamp(2.*sy + fine_ny/2, 0., fine_ny - 1.);
+                sum += taper * bilinear_sample(fine, fine_ny, fine_nx, 1, 0, fx, fy);
+            }
+            return sum;
+        };
+        const double value = sample(dx, dy);
+        result[0] += star[0] * value;
+        if (correction) {
+            result[0] = std::max(0., result[0]);
+        }
+        if (derivatives > 0) {
+            constexpr double step = .01;
+            result[1] += value;
+            result[2] += star[0] * (sample(dx - step, dy) - value) / step;
+            result[3] += star[0] * (sample(dx, dy - step) - value) / step;
+        }
+    }
+};
+
+BilinearPsf bilinear_psf(const DoubleArray& data, py::ssize_t image_ny,
+                         py::ssize_t image_nx, double radius, bool correction,
+                         const DoubleArray& fine, double core_full, double core_outer) {
+    if (!data.size() && correction && !fine.size()) {
+        return {};
+    }
+    const auto dims = data.ndim();
+    if ((dims != 2 && dims != 3) || data.shape(0) < 3 || data.shape(1) < 3 ||
+        data.shape(0) % 2 == 0 || data.shape(1) % 2 == 0 ||
+        (dims == 3 && (data.shape(2) != 4 || image_ny <= 0 || image_nx <= 0)) ||
+        !std::isfinite(radius) || radius < 0) {
+        throw py::value_error("Invalid bilinear PSF table");
+    }
+    BilinearPsf table{data.data(), data.shape(0), data.shape(1), dims == 2 ? 1 : data.shape(2),
+                      image_ny, image_nx, radius, correction};
+    if (fine.size()) {
+        if (!correction || dims != 2 || fine.ndim() != 2 || fine.shape(0) < 3 ||
+            fine.shape(1) < 3 || fine.shape(0) % 2 == 0 || fine.shape(1) % 2 == 0 ||
+            !(0 < core_full && core_full < core_outer && core_outer <= radius) ||
+            core_outer > .5 * (std::min(fine.shape(0), fine.shape(1)) / 2)) {
+            throw py::value_error("Invalid fine-core lookup table");
+        }
+        table.fine = fine.data();
+        table.fine_ny = fine.shape(0);
+        table.fine_nx = fine.shape(1);
+        table.core_full = core_full;
+        table.core_outer = core_outer;
+    }
+    return table;
+}
+
+// A fully empirical PSF gets its entire profile from the bilinear table.
+int parse_empirical_base(const DoubleArray&) { return 0; }
+void evaluate_empirical_base(double, double, int, int, double*) {}
+
+template <class Visit>
+void visit_psf(int psf_type, Visit visit) {
+    switch (psf_type) {
+        case 1: visit(parse_gaussian_parameters, evaluate_gaussian_sample); break;
+        case 2: visit(parse_moffat_parameters, evaluate_moffat_sample); break;
+        case 3: visit(parse_penny_parameters, evaluate_penny_sample); break;
+        case 4: visit(parse_gausspow_parameters, evaluate_gausspow_sample); break;
+        case 5: visit(parse_sersic_parameters, evaluate_sersic_sample); break;
+        case 6: visit(parse_empirical_base, evaluate_empirical_base); break;
+    }
 }
 
 py::object sequential_sweep_impl(
@@ -1265,7 +1433,7 @@ py::object sequential_sweep_impl(
     int psf_type, const DoubleArray& shape, double radius, int osamp,
     bool recover_local, int centroid_steps, double centroid_tolerance,
     const double* sky_offsets = nullptr, py::ssize_t width = 0,
-    double* model = nullptr) {
+    double* model = nullptr, const BilinearPsf* lookup = nullptr) {
     const auto nstars = static_cast<py::ssize_t>(footprints.size());
     const auto npars = 3 * nstars + 1;
     const auto npix = residual.size();
@@ -1277,7 +1445,7 @@ py::object sequential_sweep_impl(
         !vector_size(parameters, npars) || !vector_size(free, npars) ||
         !vector_size(lower, npars) || !vector_size(upper, npars) ||
         !vector_size(order, nstars) || fit_pixels.size() != footprints.size() ||
-        shape.ndim() != 1 || psf_type < 1 || psf_type > 5 ||
+        shape.ndim() != 1 || psf_type < 1 || psf_type > (lookup ? 6 : 5) ||
         (osamp != 1 && osamp != 4)) {
         throw py::value_error("Invalid sequential fitting arguments");
     }
@@ -1345,6 +1513,9 @@ py::object sequential_sweep_impl(
                 }
                 for (auto& value : values) {
                     value *= norm;
+                }
+                if (lookup && dx * dx + dy * dy <= radius * radius) {
+                    lookup->add(px, py, trial.data(), derivatives, values.data());
                 }
                 return values;
             };
@@ -1523,13 +1694,7 @@ py::object sequential_sweep_impl(
             return true;
         };
         bool solved = false;
-        switch (psf_type) {
-            case 1: solved = update(parse_gaussian_parameters, evaluate_gaussian_sample); break;
-            case 2: solved = update(parse_moffat_parameters, evaluate_moffat_sample); break;
-            case 3: solved = update(parse_penny_parameters, evaluate_penny_sample); break;
-            case 4: solved = update(parse_gausspow_parameters, evaluate_gausspow_sample); break;
-            case 5: solved = update(parse_sersic_parameters, evaluate_sersic_sample); break;
-        }
+        visit_psf(psf_type, [&](auto parse, auto evaluate) { solved = update(parse, evaluate); });
         if (!solved) {
             return py::none();
         }
@@ -1553,7 +1718,7 @@ py::object sequential_sweep(
 DoubleArray render_sequential_model(
     py::ssize_t ny, py::ssize_t nx, const std::vector<IndexArray>& footprints,
     const DoubleArray& parameters, int psf_type, const DoubleArray& shape,
-    double radius, int osamp) {
+    double radius, int osamp, const BilinearPsf* lookup) {
     DoubleArray model({ny, nx});
     auto* pixels = model.mutable_data();
     std::fill_n(pixels, model.size(), 0.0);
@@ -1584,16 +1749,14 @@ DoubleArray render_sequential_model(
                                  y + (iy + 0.5) / osamp - 0.5, parsed, 0, &value);
                     }
                 }
-                pixels[pixel] += value * norm;
+                value *= norm;
+                if (lookup) {
+                    lookup->add(x, y, pars, 0, &value);
+                }
+                pixels[pixel] += value;
             }
         };
-        switch (psf_type) {
-            case 1: render(parse_gaussian_parameters, evaluate_gaussian_sample); break;
-            case 2: render(parse_moffat_parameters, evaluate_moffat_sample); break;
-            case 3: render(parse_penny_parameters, evaluate_penny_sample); break;
-            case 4: render(parse_gausspow_parameters, evaluate_gausspow_sample); break;
-            case 5: render(parse_sersic_parameters, evaluate_sersic_sample); break;
-        }
+        visit_psf(psf_type, render);
     }
     return model;
 }
@@ -1608,7 +1771,8 @@ struct SequentialLinearization {
 
     void build(const IndexArray& pixels, const double* parameters, const bool* free,
                py::ssize_t width, const DoubleArray& weights,
-               int psf_type, DoubleArray& star_parameters, int osamp) {
+               int psf_type, DoubleArray& star_parameters, int osamp,
+               const BilinearPsf* lookup) {
         count = 0;
         usable = false;
         output = {};
@@ -1646,19 +1810,19 @@ struct SequentialLinearization {
                                  profile, 3, value.data());
                     }
                 }
-                const auto weight = std::sqrt(weights.data()[pixel]) * norm;
+                for (auto& component : value) {
+                    component *= norm;
+                }
+                if (lookup) {
+                    lookup->add(pixel % width, pixel / width, star_parameters.data(), 3, value.data());
+                }
+                const auto weight = std::sqrt(weights.data()[pixel]);
                 for (int j = 0; j < count; ++j) {
                     jacobian[i][j] = weight * value[active[j] + 1];
                 }
             }
         };
-        switch (psf_type) {
-            case 1: fill(parse_gaussian_parameters, evaluate_gaussian_sample); break;
-            case 2: fill(parse_moffat_parameters, evaluate_moffat_sample); break;
-            case 3: fill(parse_penny_parameters, evaluate_penny_sample); break;
-            case 4: fill(parse_gausspow_parameters, evaluate_gausspow_sample); break;
-            case 5: fill(parse_sersic_parameters, evaluate_sersic_sample); break;
-        }
+        visit_psf(psf_type, fill);
 
         // The local weighted Jacobian has at most three columns. Reorthogonalize
         // them before inverting R to estimate the diagonal of (J^T W J)^-1.
@@ -1760,7 +1924,7 @@ struct SequentialLinearization {
 DoubleArray sequential_parameter_errors(
     py::ssize_t width, const std::vector<IndexArray>& fit_pixels,
     const DoubleArray& pars, const DoubleArray& weights, const BoolArray& free,
-    int psf_type, const DoubleArray& shape, int osamp) {
+    int psf_type, const DoubleArray& shape, int osamp, const BilinearPsf* lookup) {
     DoubleArray errors(pars.size());
     errors.mutable_data()[pars.size() - 1] = 0.0;
     DoubleArray star_parameters(3 + shape.size());
@@ -1769,7 +1933,7 @@ DoubleArray sequential_parameter_errors(
     for (std::size_t star = 0; star < fit_pixels.size(); ++star) {
         const auto base = 3 * star;
         linearization.build(fit_pixels[star], pars.data() + base, free.data() + base,
-                            width, weights, psf_type, star_parameters, osamp);
+                            width, weights, psf_type, star_parameters, osamp, lookup);
         std::copy_n(linearization.output.data(), 3, errors.mutable_data() + base);
     }
     return errors;
@@ -1932,7 +2096,10 @@ py::tuple sequential_fit(
     const DoubleArray& lower, const DoubleArray& upper, int psf_type, const DoubleArray& shape,
     double radius, double footprint_radius, double fitradius, int osamp, int maxiter,
     double tolerance, int reskyiter, bool nofreeze, int centroid_steps,
-    double sky_inner, double sky_outer, bool reactivate, double sky_tolerance) {
+    double sky_inner, double sky_outer, bool reactivate, double sky_tolerance,
+    const DoubleArray& lookup_data, py::ssize_t lookup_image_ny,
+    py::ssize_t lookup_image_nx, double lookup_radius, const DoubleArray& lookup_fine,
+    double core_full, double core_outer) {
     const auto nstars = order.size();
     if (centroid_steps < 1 || image.ndim() != 2 || image.size() == 0 ||
         image_error.ndim() != 2 || image_error.shape(0) != image.shape(0) ||
@@ -1943,10 +2110,13 @@ py::tuple sequential_fit(
         free.ndim() != 1 || free.size() != initial.size() ||
         !std::isfinite(fitradius) || fitradius < 0 ||
         !std::isfinite(footprint_radius) || footprint_radius < 0 ||
-        psf_type < 1 || psf_type > 5 || (osamp != 1 && osamp != 4)) {
+        psf_type < 1 || psf_type > 6 || (osamp != 1 && osamp != 4)) {
         throw py::value_error("Invalid full sequential fitting arguments");
     }
     const auto ny = image.shape(0), nx = image.shape(1);
+    const auto table = bilinear_psf(lookup_data, lookup_image_ny, lookup_image_nx,
+                                    lookup_radius, psf_type != 6, lookup_fine, core_full, core_outer);
+    const auto* lookup = table.data ? &table : nullptr;
     const auto footprints = sequential_pixel_lists(initial, mask, ny, nx, footprint_radius);
     const auto fit_pixels = sequential_pixel_lists(initial, mask, ny, nx, std::min(fitradius, footprint_radius));
     const auto outer_fit_pixels = fitradius > footprint_radius
@@ -1978,7 +2148,7 @@ py::tuple sequential_fit(
     };
 
     DoubleArray pars(initial.size(), initial.data());
-    auto model = render_sequential_model(ny, nx, footprints, pars, psf_type, shape, radius, osamp);
+    auto model = render_sequential_model(ny, nx, footprints, pars, psf_type, shape, radius, osamp, lookup);
     auto sky = make_sky(model);
     DoubleArray residual(image.size());
     auto* residual_data = residual.mutable_data();
@@ -2013,7 +2183,7 @@ py::tuple sequential_fit(
                                             residual, weights, active_parameters, lower, upper,
                                             psf_type, shape, radius, osamp, true,
                                             centroid_steps, tolerance * 0.01,
-                                            sky_offsets.data(), nx, model.mutable_data()).cast<py::tuple>();
+                                            sky_offsets.data(), nx, model.mutable_data(), lookup).cast<py::tuple>();
         pars = result[0].cast<DoubleArray>();
         residual = result[1].cast<DoubleArray>();
         residual_data = residual.mutable_data();
@@ -2087,7 +2257,7 @@ py::tuple sequential_fit(
             auto& linearization = reactivate ? linearizations[star] : scratch;
             if (!frozen[star]) {
                 linearization.build(pixels, pars.data() + base, free.data() + base,
-                                    nx, weights, psf_type, star_parameters, osamp);
+                                    nx, weights, psf_type, star_parameters, osamp, lookup);
             }
             frozen[star] = linearization.converged(pixels, residual_data, weights.data(),
                                                    pars.data() + base, lower.data() + base,
@@ -2110,7 +2280,7 @@ py::tuple sequential_fit(
         }
     }
     auto errors = sequential_parameter_errors(nx, fit_pixels, pars, weights, free,
-                                              psf_type, shape, osamp);
+                                              psf_type, shape, osamp, lookup);
     DoubleArray chisq(nstars), rms(nstars);
     for (py::ssize_t star = 0; star < nstars; ++star) {
         const auto& pixels = diagnostic_pixels[star];
@@ -2150,7 +2320,7 @@ template <class Real, class Parse, class Evaluate>
 bool forced_centroid_step(
     const PixelBox& fit, py::ssize_t nx, const Real* data, const double* weights,
     DoubleArray& parameters, double old_amp, double xc, double yc, double radius,
-    int osamp, Parse parse, Evaluate evaluate,
+    int osamp, Parse parse, Evaluate evaluate, const BilinearPsf* lookup,
     double& amplitude, double& dx, double& dy, double& variance_factor) {
     const LocalVector initial{old_amp > 0 ? old_amp : 1.0, xc, yc, 0};
     const double norm = 1.0 / (osamp * osamp);
@@ -2171,9 +2341,15 @@ bool forced_centroid_step(
                 if (std::sqrt(rx*rx + ry*ry) > radius) {
                     values[0] = 0;
                 }
+                for (auto& value : values) {
+                    value *= norm;
+                }
+                if (lookup && rx * rx + ry * ry <= radius * radius) {
+                    lookup->add(ix, iy, trial.data(), derivatives, values.data());
+                }
                 const auto pixel = iy * nx + ix;
-                consume(data[pixel] - values[0] * norm - trial[3], weights[pixel],
-                        LocalVector{values[1]*norm, values[2]*norm, values[3]*norm, 1});
+                consume(data[pixel] - values[0] - trial[3], weights[pixel],
+                        LocalVector{values[1], values[2], values[3], 1});
             }
         }
     };
@@ -2251,16 +2427,27 @@ py::object forced_amplitudes(
     const py::array_t<Real, py::array::c_style | py::array::forcecast>& image,
     const DoubleArray& weights, const DoubleArray& x, const DoubleArray& y,
     const DoubleArray& amplitude, const IndexArray& stars, double fit_radius,
-    int psf_type, const DoubleArray& shape, double radius, int osamp) {
+    int psf_type, const DoubleArray& shape, double radius, int osamp,
+    const DoubleArray& lookup_data, py::ssize_t lookup_image_ny, py::ssize_t lookup_image_nx,
+    double lookup_radius, const DoubleArray& old_positions, const DoubleArray& lookup_fine,
+    double core_full, double core_outer) {
     if (image.ndim() != 2 || weights.ndim() != 2 ||
         weights.shape(0) != image.shape(0) || weights.shape(1) != image.shape(1) ||
         x.ndim() != 1 || y.ndim() != 1 || amplitude.ndim() != 1 || stars.ndim() != 1 ||
         x.size() != y.size() || x.size() != amplitude.size() || shape.ndim() != 1 ||
-        psf_type < 1 || psf_type > 5 || (osamp != 1 && osamp != 4) ||
+        psf_type < 1 || psf_type > 6 || (osamp != 1 && osamp != 4) ||
         !std::isfinite(radius) || radius < 0 || !std::isfinite(fit_radius) || fit_radius < 0) {
         throw py::value_error("Invalid forced amplitude fitting arguments");
     }
     const auto ny = image.shape(0), nx = image.shape(1);
+    const auto table = bilinear_psf(lookup_data, lookup_image_ny, lookup_image_nx,
+                                    lookup_radius, psf_type != 6, lookup_fine, core_full, core_outer);
+    const auto* lookup = table.data ? &table : nullptr;
+    const bool relocate = old_positions.size() != 0;
+    if (relocate && (old_positions.ndim() != 2 || old_positions.shape(0) != x.size() ||
+                     old_positions.shape(1) != 2)) {
+        throw py::value_error("Invalid previous forced source positions");
+    }
     // Keep the original image intact if any source needs the Python fallback.
     py::array_t<Real> residual({ny, nx}, image.data());
     DoubleArray result({stars.size(), Recenter ? py::ssize_t{6} : py::ssize_t{4}});
@@ -2271,19 +2458,75 @@ py::object forced_amplitudes(
     DoubleArray parameters(3 + shape.size());
     *parameters.mutable_data() = 1.0;
     std::copy_n(shape.data(), shape.size(), parameters.mutable_data() + 3);
+    const auto inside = [&](double xc, double yc) {
+        return xc >= 0 && xc < nx && yc >= 0 && yc < ny;
+    };
+    const auto sample_footprint = [&](double xc, double yc, const PixelBox& box, auto consume) {
+        *parameters.mutable_data(0) = 1.0;
+        *parameters.mutable_data(1) = xc;
+        *parameters.mutable_data(2) = yc;
+        const auto sample = [&](auto parse, auto evaluate) {
+            const auto profile = parse(parameters);
+            for (auto iy = box.y0; iy < box.y1; ++iy) {
+                for (auto ix = box.x0; ix < box.x1; ++ix) {
+                    const double dx = ix - xc, dy = iy - yc;
+                    double value = 0.0;
+                    if (std::sqrt(dx * dx + dy * dy) <= radius) {
+                        for (int sy = 0; sy < osamp; ++sy) {
+                            for (int sx = 0; sx < osamp; ++sx) {
+                                evaluate(ix + (sx + 0.5) / osamp - 0.5,
+                                         iy + (sy + 0.5) / osamp - 0.5, profile, 0, &value);
+                            }
+                        }
+                        value *= norm;
+                        if (lookup) {
+                            lookup->add(ix, iy, parameters.data(), 0, &value);
+                        }
+                    }
+                    consume(ix, iy, value);
+                }
+            }
+        };
+        visit_psf(psf_type, sample);
+    };
+
+    if (relocate) {
+        // Restore every old model before placing any model at its new center.
+        for (int phase : {1, -1}) {
+            for (py::ssize_t star = 0; star < x.size(); ++star) {
+                const double amp = amplitude.data()[star];
+                const double old_x = old_positions.data()[2 * star];
+                const double old_y = old_positions.data()[2 * star + 1];
+                const double new_x = x.data()[star], new_y = y.data()[star];
+                if (!(amp > 0) || (old_x == new_x && old_y == new_y)) {
+                    continue;
+                }
+                const double xc = phase > 0 ? old_x : new_x;
+                const double yc = phase > 0 ? old_y : new_y;
+                if (inside(xc, yc)) {
+                    sample_footprint(xc, yc, forced_box(xc, yc, radius, nx, ny),
+                        [&](auto ix, auto iy, double value) { data[iy * nx + ix] += phase * amp * value; });
+                }
+            }
+        }
+    }
+
     std::vector<double> unit;
     for (py::ssize_t i = 0; i < stars.size(); ++i) {
         const auto star = *stars.data(i);
         if (star < 0 || star >= x.size()) {
             throw py::value_error("Forced source index is out of range");
         }
-        const double xc = *x.data(star), yc = *y.data(star), old_amp = *amplitude.data(star);
-        if (!(xc >= 0 && xc < nx && yc >= 0 && yc < ny) || !std::isfinite(old_amp) || old_amp < 0) {
+        const double xc = x.data()[star], yc = y.data()[star], old_amp = amplitude.data()[star];
+        if (!inside(xc, yc) && relocate) {
+            for (int k = 0; k < (Recenter ? 6 : 4); ++k) {
+                out(i, k) = 0.0;
+            }
+            continue;
+        }
+        if (!inside(xc, yc) || !std::isfinite(old_amp) || old_amp < 0) {
             return py::none();
         }
-        *parameters.mutable_data() = 1.0;
-        *parameters.mutable_data(1) = xc;
-        *parameters.mutable_data(2) = yc;
 
         const auto footprint = forced_box(xc, yc, radius, nx, ny);
         const auto fit = forced_box(xc, yc, fit_radius, nx, ny);
@@ -2294,31 +2537,9 @@ py::object forced_amplitudes(
             return py::none();
         }
         unit.resize(width * (footprint.y1 - footprint.y0));
-        const auto sample_footprint = [&](const auto& profile, auto evaluate) {
-            for (auto iy = footprint.y0; iy < footprint.y1; ++iy) {
-                for (auto ix = footprint.x0; ix < footprint.x1; ++ix) {
-                    const double dx = ix - xc, dy = iy - yc;
-                    std::array<double, 1> value{};
-                    if (std::sqrt(dx * dx + dy * dy) <= radius) {
-                        for (int sy = 0; sy < osamp; ++sy) {
-                            for (int sx = 0; sx < osamp; ++sx) {
-                                evaluate(ix + (sx + 0.5) / osamp - 0.5,
-                                         iy + (sy + 0.5) / osamp - 0.5,
-                                         profile, 0, value.data());
-                            }
-                        }
-                    }
-                    unit[(iy - footprint.y0) * width + ix - footprint.x0] = value[0] * norm;
-                }
-            }
-        };
-        switch (psf_type) {
-            case 1: sample_footprint(parse_gaussian_parameters(parameters), evaluate_gaussian_sample); break;
-            case 2: sample_footprint(parse_moffat_parameters(parameters), evaluate_moffat_sample); break;
-            case 3: sample_footprint(parse_penny_parameters(parameters), evaluate_penny_sample); break;
-            case 4: sample_footprint(parse_gausspow_parameters(parameters), evaluate_gausspow_sample); break;
-            case 5: sample_footprint(parse_sersic_parameters(parameters), evaluate_sersic_sample); break;
-        }
+        sample_footprint(xc, yc, footprint, [&](auto ix, auto iy, double value) {
+            unit[(iy - footprint.y0) * width + ix - footprint.x0] = value;
+        });
         const auto footprint_values = [&](auto operation) {
             for (auto iy = footprint.y0; iy < footprint.y1; ++iy) {
                 for (auto ix = footprint.x0; ix < footprint.x1; ++ix) {
@@ -2344,17 +2565,11 @@ py::object forced_amplitudes(
         if constexpr (Recenter) {
             const auto solve = [&](auto parse, auto evaluate) {
                 return forced_centroid_step(fit, nx, data, weight, parameters,
-                                            old_amp, xc, yc, radius, osamp, parse, evaluate,
+                                            old_amp, xc, yc, radius, osamp, parse, evaluate, lookup,
                                             fitted, dx, dy, variance_factor);
             };
             bool solved = false;
-            switch (psf_type) {
-                case 1: solved = solve(parse_gaussian_parameters, evaluate_gaussian_sample); break;
-                case 2: solved = solve(parse_moffat_parameters, evaluate_moffat_sample); break;
-                case 3: solved = solve(parse_penny_parameters, evaluate_penny_sample); break;
-                case 4: solved = solve(parse_gausspow_parameters, evaluate_gausspow_sample); break;
-                case 5: solved = solve(parse_sersic_parameters, evaluate_sersic_sample); break;
-            }
+            visit_psf(psf_type, [&](auto parse, auto evaluate) { solved = solve(parse, evaluate); });
             if (!solved) {
                 return py::none();
             }
@@ -2568,12 +2783,39 @@ PYBIND11_MODULE(_models_cpp, module) {
                py::arg("centroid_free") = py::none());
     module.def("line_search_costs", &line_search_costs);
     module.def("sequential_sweep", &sequential_sweep);
-    module.def("sequential_fit", &sequential_fit);
-    module.def("profile_psf_stars", &profile_psf_stars);
-    module.def("forced_amplitudes_f32", &forced_amplitudes<float>);
-    module.def("forced_amplitudes_f64", &forced_amplitudes<double>);
-    module.def("forced_recenter_f32", &forced_amplitudes<float, true>);
-    module.def("forced_recenter_f64", &forced_amplitudes<double, true>);
+    module.def("sequential_fit", &sequential_fit,
+               py::arg("image"), py::arg("mask"), py::arg("image_error"),
+               py::arg("order"), py::arg("initial"), py::arg("free"),
+               py::arg("lower"), py::arg("upper"), py::arg("psf_type"), py::arg("shape"),
+               py::arg("radius"), py::arg("footprint_radius"), py::arg("fitradius"),
+               py::arg("osamp"), py::arg("maxiter"), py::arg("tolerance"),
+               py::arg("reskyiter"), py::arg("nofreeze"), py::arg("centroid_steps"),
+               py::arg("sky_inner"), py::arg("sky_outer"), py::arg("reactivate"),
+               py::arg("sky_tolerance"), py::arg("lookup_data") = DoubleArray(0),
+               py::arg("lookup_image_ny") = 0, py::arg("lookup_image_nx") = 0,
+               py::arg("lookup_radius") = 0., py::arg("lookup_fine") = DoubleArray(0),
+               py::arg("core_full") = 0., py::arg("core_outer") = 0.);
+    module.attr("fine_core_lookup") = true;
+    module.attr("sequential_bilinear_lookup") = true;
+    module.def("profile_psf_stars", &profile_psf_stars,
+               py::arg("x"), py::arg("y"), py::arg("flux"), py::arg("error"),
+               py::arg("offsets"), py::arg("seeds"), py::arg("psf_type"), py::arg("shape"),
+               py::arg("radius"), py::arg("osamp"), py::arg("clip"),
+               py::arg("derivatives") = false);
+    const auto bind_forced = [&](const char* name, auto kernel) {
+        module.def(name, kernel, py::arg("image"), py::arg("weights"), py::arg("x"), py::arg("y"),
+                   py::arg("amplitude"), py::arg("stars"), py::arg("fit_radius"),
+                   py::arg("psf_type"), py::arg("shape"), py::arg("radius"), py::arg("osamp"),
+                   py::arg("lookup_data") = DoubleArray(0), py::arg("lookup_image_ny") = 0,
+                   py::arg("lookup_image_nx") = 0, py::arg("lookup_radius") = 0.,
+                   py::arg("old_positions") = DoubleArray(0), py::arg("lookup_fine") = DoubleArray(0),
+                   py::arg("core_full") = 0., py::arg("core_outer") = 0.);
+    };
+    bind_forced("forced_amplitudes_f32", &forced_amplitudes<float>);
+    bind_forced("forced_amplitudes_f64", &forced_amplitudes<double>);
+    bind_forced("forced_recenter_f32", &forced_amplitudes<float, true>);
+    bind_forced("forced_recenter_f64", &forced_amplitudes<double, true>);
+    module.attr("forced_bilinear_lookup") = true;
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
         "gaussian2d",

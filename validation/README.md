@@ -1,0 +1,44 @@
+# Synthetic photometry validation
+
+Run from the repository root with the Prometheus version under test installed
+and its C++ extension available.
+
+```bash
+python validation/run.py --output validation-report.json
+```
+
+The suite calls the public photometry pipeline on synthetic images with known
+sky, source positions, and integrated fluxes. It covers a narrow Gaussian,
+a broad Moffat, a Gaussian with lookup correction for broad wings, and an
+asymmetric Penny profile with a lookup correction. Each case uses 196 stars
+with varied brightness and subpixel positions. Three fixed random seeds
+generate independent star catalogs, Poisson noise, and read noise.
+
+The `subpixel-core` case adds a narrow, offset feature to a pixel-integrated
+Gaussian core. A single centered analytic profile cannot reproduce this
+asymmetry. The analytic shape and lookup are trained on a separate synthetic
+image. Both are then evaluated with free flux and centroid on the same
+held-out sources, starting from the same known source list. The check
+requires the lookup to reduce median absolute flux error on common matches.
+The JSON reports both profiles' errors and subpixel flux biases. Use this
+fixture to compare lookup sampling schemes, for example with
+`--case subpixel-core --lookup-core 1.0`. The injected center
+refers to the primary component.
+
+The runner uses one-to-one matches within one pixel and measures recovery,
+median absolute relative flux error, and centroid RMS. The JSON report also
+includes signed flux bias by brightness and subpixel position, the selected
+PSF and lookup settings, and wall time. Flux truth is the sum over the injected
+PSF footprint. The asymmetric source's reference position is its primary
+component. The image has a supplied sky map to exercise its preservation
+through the pipeline.
+
+For a smaller run, select a case and seed.
+
+```bash
+python validation/run.py --case asymmetric-lookup --seed 901
+```
+
+The checks in `run.py` use scenario-specific limits so material changes in
+recovery or photometric accuracy cause a nonzero exit status. Wall time is
+reported for comparison across runs. The suite runs independently of pytest.

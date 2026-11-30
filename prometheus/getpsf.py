@@ -22,6 +22,8 @@ from scipy.interpolate import RectBivariateSpline
 from scipy.ndimage import map_coordinates
 #from astropy.nddata import CCDData,StdDevUncertainty
 from scipy.spatial import cKDTree
+from scipy.sparse import coo_matrix
+from scipy.sparse.linalg import lsqr
 import copy
 import logging
 import time
@@ -137,6 +139,90 @@ def starcube(cat,image,npix=51,fillvalue=np.nan,*,mask_aware=False,aligned_radiu
         ycover = (offsets >= bbox.iymin - ycen) & (offsets <= bbox.iymax - 1 - ycen)
         cube[:,:,i][np.ix_(ycover, xcover)] = f(offsets[ycover], offsets[xcover], grid=True)
     return cube
+
+def _lookup_basis(u, v, size):
+    ix = np.clip(np.floor(u).astype(int), 0, size - 2)
+    iy = np.clip(np.floor(v).astype(int), 0, size - 2)
+    du, dv = u - ix, v - iy
+    origin = iy * size + ix
+    nodes = np.column_stack((origin, origin + 1, origin + size, origin + size + 1))
+    basis = np.column_stack(((1 - du)*(1 - dv), du*(1 - dv), (1 - du)*dv, du*dv))
+    return nodes, basis
+
+
+def _detector_lookup(psf, image, stars, *, core=None):
+    """Fit a constant bilinear lookup directly to unmasked detector pixels."""
+    size = psf.npix
+    radius = psf.radius
+    fine_size = 0
+    if core is not None:
+        full = core * psf.fwhm()
+        outer = min(radius, full + .5 * psf.fwhm())
+        if not 0 < full < outer:
+            raise ValueError('Fine lookup core must leave room for a taper inside the PSF footprint')
+        fine_size = 2 * int(np.ceil(2 * outer)) + 1
+    columns, values, residuals = [], [], []
+    sky, error = image.sky, image.error
+    for star in stars:
+        amp, xc, yc = (float(star[key]) for key in ('amp', 'x', 'y'))
+        if not np.all(np.isfinite((amp, xc, yc))) or amp <= 0:
+            continue
+        box = psf.starbbox((xc, yc), image.shape, radius)
+        x, y = psf.bbox2xy(box)
+        data = image.data[box.slices] - sky[box.slices]
+        err = error[box.slices]
+        dx, dy = x - xc, y - yc
+        good = ((dx**2 + dy**2 <= radius**2) & np.isfinite(data)
+                & np.isfinite(err) & (err > 0))
+        if image.mask is not None:
+            good &= ~image.mask[box.slices]
+        if not np.any(good):
+            continue
+        x, y, err = x[good], y[good], err[good]
+        data = data[good]
+        dx, dy = dx[good], dy[good]
+        nodes, basis = _lookup_basis(dx + size//2, dy + size//2, size)
+        if fine_size:
+            center = fine_size // 2
+            fine_x = np.clip(2.*dx + center, 0, fine_size - 1)
+            fine_y = np.clip(2.*dy + center, 0, fine_size - 1)
+            fine_nodes, fine_basis = _lookup_basis(fine_x, fine_y, fine_size)
+            fine_basis *= models.lookup_core_weight(np.hypot(dx, dy), full, outer)[:, None]
+            nodes = np.column_stack((nodes, fine_nodes + size**2))
+            basis = np.column_stack((basis, fine_basis))
+        columns.append(nodes)
+        values.append(basis * (amp / err)[:, None])
+        residuals.append((data - psf(x, y, pars=[amp, xc, yc], nolookup=True)) / err)
+
+    if not residuals:
+        return None
+    residual = np.concatenate(residuals)
+    rows = np.repeat(np.arange(len(residual)), 8 if fine_size else 4)
+    design = coo_matrix((np.concatenate(values).ravel(), (rows, np.concatenate(columns).ravel())),
+                        shape=(len(residual), size**2 + fine_size**2)).tocsr()
+    # Normalize columns for the sparse solve. Damping keeps poorly sampled
+    # combinations of table entries from undoing each other at large amplitude.
+    power = np.asarray(design.power(2).sum(axis=0)).ravel()
+    measured = power > 0
+    floor = np.median(power[measured]) * 0.01
+    scale = np.zeros_like(power)
+    scale[measured] = 1 / np.sqrt(np.maximum(power[measured], floor))
+    if fine_size:
+        scale[size**2:] *= .5
+    design = design.multiply(scale).tocsr()
+    weight = np.ones(len(residual))
+    for _ in range(3):
+        correction = lsqr(design.multiply(weight[:, None]).tocsr(), residual * weight,
+                          damp=0.03, atol=1e-6, btol=1e-6, iter_lim=100)[0]
+        discrepancy = np.abs(residual - design @ correction)
+        weight = np.sqrt(3.0 / np.maximum(discrepancy, 3.0))
+    correction *= scale
+    coarse = correction[:size**2].reshape(size, size)
+    if fine_size:
+        return models.CoreLookup(coarse, correction[size**2:].reshape(fine_size, fine_size),
+                                 full, outer)
+    return coarse
+
 
 def mkempirical(cube,order=0,coords=None,shape=None,rect=False,lookup=False):
     """
@@ -750,32 +836,26 @@ class PSFFitter(object):
         new_dbeta = alpha * search_gradient
         return alpha,new_dbeta
 
-    def mklookup(self,order=0):
+    def mklookup(self,order=0,korder=1,*, detector=True, core=None):
         """ Make an empirical look-up table for the residuals."""
 
-        # Make the empirical EPSF
-        cube = starcube(self.cat, self.image, npix=self.psf.npix, mask_aware=True)
-        axis = np.arange(self.psf.npix) - self.psf.npix // 2
-        xx, yy = np.meshgrid(axis, axis)
-        cube -= self.psf(xx, yy, pars=[1.0, 0.0, 0.0])[:, :, None]
-        coords = (self.cat['x'].data,self.cat['y'].data)
-        epsf,nbadstar,rms = mkempirical(cube,order=order,coords=coords,shape=self.image.shape,lookup=True)
-        lookup = models.PSFEmpirical(epsf,imshape=self.image.shape,order=order,lookup=True)
+        table = None
+        if detector and order == 0 and korder == 1:
+            table = _detector_lookup(self.psf, self.image, self.cat, core=core)
+        if isinstance(table, models.CoreLookup):
+            self.psf.lookup = table
+            return
+        if table is None:
+            cube = starcube(self.cat, self.image, npix=self.psf.npix, mask_aware=True)
+            axis = np.arange(self.psf.npix) - self.psf.npix // 2
+            xx, yy = np.meshgrid(axis, axis)
+            cube -= self.psf(xx, yy, pars=[1., 0., 0.], nolookup=True)[:, :, None]
+            coords = (self.cat['x'].data, self.cat['y'].data)
+            table, _, _ = mkempirical(cube, order=order, coords=coords,
+                                     shape=self.image.shape, lookup=True)
+        self.psf.lookup = models.PSFEmpirical(table, imshape=self.image.shape, order=order,
+                                              lookup=True, korder=korder)
 
-        # DAOPHOT does some extra analysis to make sure the flux
-        # in the residual component is okay
-
-        # -make sure
-        #  -to take the total flux into account (not varying across image)
-        #  -make sure the amp=1 at center
-        #  -make sure all PSF values are >=0
-                             
-        # Add the lookup table to the PSF model
-        self.psf.lookup = lookup
-
-        #import pdb; pdb.set_trace()
-        
-        
     def starmodel(self,star=None,pars=None):
         """ Generate 2D star model images that can be compared to the original cutouts.
              if star=None, then it will return all of them as a list."""
@@ -822,36 +902,32 @@ def _fit_robust_shape(fitter, psf_type, maxiter, minpercdiff):
     if psf_type == 5:
         lower[2] = max(lower[2], 1e-6)
 
+    last_shape = None
+    last_profile = None
+
     def profile(shape):
-        return profile_psf_stars(
-            x, y, fitter.imflatten, fitter.errflatten, offsets, seeds,
-            psf_type, shape, psf.radius, 4 if psf.binned is True else 1, clip,
-        )
+        nonlocal last_shape, last_profile
+        if not np.array_equal(shape, last_shape):
+            last_profile = profile_psf_stars(
+                x, y, fitter.imflatten, fitter.errflatten, offsets, seeds,
+                psf_type, shape, psf.radius, 4 if psf.binned is True else 1, clip,
+                derivatives=True,
+            )
+            last_shape = shape.copy()
+        return last_profile
 
     def residual(shape):
         return profile(shape)[0][good_pixels]
 
     def jacobian(shape):
-        # Refit the stellar nuisance parameters at each shape perturbation.
-        base = residual(shape)
-        jac = np.empty((base.size, shape.size))
-        for j, value in enumerate(shape):
-            step = 1e-4 * max(abs(value), 1.0)
-            lo, hi = max(value - step, lower[j]), min(value + step, upper[j])
-            trial = shape.copy()
-            trial[j] = lo
-            left = base if lo == value else residual(trial)
-            trial[j] = hi
-            right = base if hi == value else residual(trial)
-            jac[:, j] = (right - left) / (hi - lo)
-        return jac
+        return profile(shape)[2][good_pixels]
 
     result = least_squares(
         residual, np.clip(psf.params, lower, upper), jac=jacobian,
         bounds=(lower, upper), loss="huber", f_scale=clip, max_nfev=3*maxiter,
         xtol=min(1e-4, max(minpercdiff / 100, 1e-8)),
     )
-    z, fit = profile(result.x)
+    z, fit, _ = profile(result.x)
     fitter.staramp[:], fitter.starxcen[:], fitter.starycen[:] = fit[:, :3].T
     for i, (start, end) in enumerate(zip(offsets[:-1], offsets[1:])):
         if end - start > 4:
@@ -864,6 +940,20 @@ def _fit_robust_shape(fitter, psf_type, maxiter, minpercdiff):
     scale = np.sum(np.minimum(z[good_pixels]**2, clip**2)) / dof
     errors = np.sqrt(np.sum(inverse**2, axis=1) * scale)
     return result.x, errors
+
+
+def _bounded_penny(psf, fitradius):
+    """Limit the wing scale to the radius supported by the fitted pixels."""
+    if type(psf) is not models.PSFPenny:
+        return psf
+    lower, upper = (np.array(bound, dtype=float, copy=True) for bound in psf.bounds)
+    upper[4] = min(upper[4], fitradius, psf.radius)
+    if not upper[4] > lower[4]:
+        raise ValueError('PSF fitting radius is too small for the Penny wing')
+    bounded = psf.copy()
+    bounded._bounds = (lower, upper)
+    bounded.params = np.clip(psf.params, lower, upper)
+    return bounded
 
 
 def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
@@ -937,7 +1027,7 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         cube1 = starcube(cat,image,npix=psf.npix,fillvalue=np.nan,mask_aware=True)
         coords = (cat['x'].data,cat['y'].data)
         epsf1,nbadstar1,rms1 = mkempirical(cube1,order=psf.order,coords=coords,shape=psf._shape)
-        initpsf = models.PSFEmpirical(epsf1,imshape=image.shape,order=psf.order)
+        initpsf = models.PSFEmpirical(epsf1,imshape=image.shape,order=psf.order,korder=psf._korder)
         pf = PSFFitter(initpsf,image,cat,fitradius=fitradius,verbose=False)
         # Fit the amp, xcen, ycen properly
         xdata = np.arange(pf.ntotpix)
@@ -959,13 +1049,18 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         # Remake the empirical EPSF    
         cube = starcube(psfcat,image,npix=psf.npix,fillvalue=np.nan,mask_aware=True)
         epsf,nbadstar,rms = mkempirical(cube,order=psf.order,coords=coords,shape=psf._shape)
-        newpsf = models.PSFEmpirical(epsf,imshape=image.shape,order=psf.order)
+        newpsf = models.PSFEmpirical(epsf,imshape=image.shape,order=psf.order,korder=psf._korder)
         if verbose:
             print('Median RMS: '+str(np.median(pf.starrms)))
             print('dt = %.2f sec' % (time.time()-t0))
         return newpsf, None, None, psfcat, pf
 
     
+    original_psf = psf
+    if type(psf) is models.PSFPenny:
+        if fitradius is None:
+            fitradius = 1.5 * psf.fwhm()
+        psf = _bounded_penny(psf, fitradius)
     native_type = _native_psf_type(psf) if robust else None
     pf = PSFFitter(psf,image,cat,fitradius=fitradius,verbose=False,
                    valid_only=native_type is not None)
@@ -978,8 +1073,9 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         bestpar, perror = _fit_robust_shape(pf, native_type, maxiter, minpercdiff)
     elif method=='curve_fit':
         # Perform the fitting
+        bounds = psf.bounds if type(psf) is models.PSFPenny else (-np.inf, np.inf)
         bestpar,cov = curve_fit(pf.model,xdata,pf.imflatten,
-                                sigma=pf.errflatten,p0=initpar,jac=pf.jac)
+                                sigma=pf.errflatten,p0=initpar,jac=pf.jac,bounds=bounds)
         perror = np.sqrt(np.diag(cov))
         
     # All other fitting methods
@@ -1043,7 +1139,7 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         print('Median RMS: '+str(np.median(pf.starrms)))
 
     # create the best-fitting PSF
-    newpsf = psf.copy()
+    newpsf = original_psf.copy()
     newpsf._params = pars                
 
     # Output best-fitting values for the PSF stars as well
@@ -1067,6 +1163,10 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
         psfcat['iymin'][i] = bbox.iymin
         psfcat['iymax'][i] = bbox.iymax        
     psfcat = Table(psfcat)
+    if type(psf) is models.PSFPenny:
+        limit = float(psf.bounds[1][4])
+        psfcat.meta.update(PSFPWMAX=limit, PSFPWCAP=bool(pars[4] >= 0.999 * limit))
+
     if native_type is not None:
         pf.psf = newpsf.copy()
         pf.cat = psfcat
@@ -1080,8 +1180,8 @@ def fitpsf(psf,image,cat,fitradius=None,method='qr',maxiter=10,minpercdiff=1.0,
     return newpsf, pars, perror, psfcat, pf
 
     
-def _robust_stack_seed(psf, image, catalog, fitradius, maxiter, minpercdiff):
-    """Fit an analytic starting shape to a median stack of aligned stamps."""
+def _aligned_psf_stack(psf, image, catalog, fitradius):
+    """Build a masked, aligned median stamp for fitting PSF shapes."""
     radius = min(max(fitradius, 3.0), psf.npix // 2)
     cube = starcube(catalog, image, npix=psf.npix, mask_aware=True,
                     aligned_radius=int(np.ceil(radius)))
@@ -1095,7 +1195,7 @@ def _robust_stack_seed(psf, image, catalog, fitradius, maxiter, minpercdiff):
     center = stack.shape[0] // 2
     y, x = np.ogrid[:stack.shape[0], :stack.shape[1]]
     fit_pixels = valid & ((x - center)**2 + (y - center)**2 <= radius**2)
-    if np.count_nonzero(fit_pixels) <= len(psf.params) + 4:
+    if not np.any(fit_pixels):
         return None
     peak = np.max(stack[fit_pixels])
     if peak <= 0:
@@ -1108,14 +1208,231 @@ def _robust_stack_seed(psf, image, catalog, fitradius, maxiter, minpercdiff):
         sky=np.zeros(stack.shape), mask=~valid,
     )
     stack_catalog = Table({"amp": [peak], "x": [float(center)], "y": [float(center)]})
+    return stack_image, stack_catalog, radius, np.count_nonzero(fit_pixels)
+
+
+def _robust_stack_seed(psf, image, catalog, fitradius, maxiter, minpercdiff):
+    """Fit an analytic starting shape to a median stack of aligned stamps."""
+    stack = _aligned_psf_stack(psf, image, catalog, fitradius)
+    if stack is None:
+        return None
+    stack_image, stack_catalog, radius, count = stack
+    if count <= len(psf.params) + 4:
+        return None
+    psf = _bounded_penny(psf, radius)
     fitter = PSFFitter(psf, stack_image, stack_catalog, fitradius=radius, valid_only=True)
     shape, _ = _fit_robust_shape(fitter, _native_psf_type(psf), maxiter, minpercdiff)
     return shape
 
 
+def _score_psf_stars(psf, fitter, seeds):
+    """Fit each PSF star on the same sky-subtracted pixels for either model."""
+    scores = np.full(fitter.nstars, np.nan)
+    catalog = np.full((fitter.nstars, 5), np.nan)
+    for i, (x, y, start, count, seed) in enumerate(zip(
+            fitter.xlist, fitter.ylist, fitter.pixstart, fitter.starnpix, seeds)):
+        data = fitter.imflatten[start:start + count]
+        error = fitter.errflatten[start:start + count]
+        valid = np.isfinite(data) & np.isfinite(error) & (error > 0)
+        if np.count_nonzero(valid) < 5 or not np.all(np.isfinite(seed)) or seed[0] <= 0:
+            continue
+        x, y, data, error = x[valid], y[valid], data[valid], error[valid]
+
+        def residual(pars):
+            return (psf(x, y, pars=pars) - data) / error
+
+        amp, xc, yc = seed
+        fit = least_squares(residual, seed, x_scale=(amp, 1, 1), max_nfev=25,
+                            bounds=([0, xc - 2, yc - 2], [np.inf, xc + 2, yc + 2]))
+        model = psf(x, y, pars=fit.x)
+        flux = np.sum(model)
+        if np.isfinite(flux) and flux > 0 and fit.x[0] > 0:
+            difference = data - model
+            scores[i] = 100 * np.sum(np.abs(difference)) / flux
+            catalog[i, :3] = fit.x
+            catalog[i, 3] = np.sqrt(np.mean(difference**2)) / fit.x[0]
+            catalog[i, 4] = np.mean(fit.fun**2)
+    return scores, catalog
+
+
+def _psf_score_improves(before, after):
+    median_before = float(np.median(before))
+    median_after = float(np.median(after))
+    fraction = float(np.mean(before > after))
+    keep = (median_before - median_after >= max(0.5, 0.10 * median_before)
+            and fraction >= 2 / 3)
+    return keep, median_before, median_after, fraction
+
+
+def _fit_stack_shape(psf, coordinates, center, target, radius, maxiter):
+    """Fit unit-flux shapes at the center of an aligned PSF stack."""
+    lower, upper = (np.array(bound, dtype=float, copy=True) for bound in psf.bounds)
+    lower[:2] = np.maximum(lower[:2], 1e-6)
+    if type(psf) is models.PSFPenny:
+        upper[4] = _bounded_penny(psf, radius).bounds[1][4]
+    if type(psf) is models.PSFMoffat:
+        lower[3] = max(lower[3], 1.000001)
+
+    def evaluate(shape):
+        model, jac = psf.jac(coordinates, 1., *center, *shape, allpars=True, retmodel=True)
+        jac = jac[:, 3:]
+        flux = np.sum(model)
+        unit = model / flux
+        return unit - target, (jac - unit[:, None] * np.sum(jac, axis=0)) / flux
+
+    result = least_squares(lambda shape: evaluate(shape)[0], np.clip(psf.params, lower, upper),
+                           jac=lambda shape: evaluate(shape)[1], bounds=(lower, upper),
+                           max_nfev=3 * maxiter)
+    psf.params = result.x
+    return 100 * float(np.sum(np.abs(result.fun)))
+
+
+def _select_analytic_psf(gaussian, image, stars, fitradius, **fit_options):
+    """Rank profiles by residual flux on the aligned stack."""
+    psf, _, _, catalog, _ = gaussian
+    stats = {'PSFMOD': 'gaussian', 'PSFMN': len(catalog)}
+    if len(catalog) < 8:
+        return gaussian, stats
+    stack = _aligned_psf_stack(psf, image, catalog, fitradius)
+    if stack is None:
+        return gaussian, stats
+    stamp, stack_catalog, radius, count = stack
+    center = (stack_catalog['x'][0], stack_catalog['y'][0])
+    y, x = np.indices(stamp.shape)
+    valid = ~stamp.mask & ((x - center[0])**2 + (y - center[1])**2 <= radius**2)
+    coordinates = np.array([x[valid], y[valid]])
+    target = stamp.data[valid]
+    flux = np.sum(target)
+    if not np.isfinite(flux) or flux <= 0:
+        return gaussian, stats
+    target = target / flux
+
+    shape = np.asarray(psf.params)
+    beta = 2.5
+    moffat_scale = np.sqrt(2 * np.log(2) / np.expm1(np.log(2) / beta))
+    seeds = (
+        ('gaussian', 'PSFMGAUS', shape.copy()),
+        ('moffat', 'PSFMMOFF', [*(shape[:2] * moffat_scale), shape[2], beta]),
+        ('penny', 'PSFMPEN', [*shape, 0.10, 2.5 * np.mean(shape[:2])]),
+    )
+    winner, best = None, None
+    for name, key, params in seeds:
+        if count <= len(params):
+            continue
+        try:
+            candidate = models.psfmodel(name, params, npix=psf.npix, binned=psf.binned)
+            score = _fit_stack_shape(candidate, coordinates, center, target, radius, fit_options['maxiter'])
+        except (ValueError, RuntimeError, np.linalg.LinAlgError):
+            continue
+        if not np.isfinite(score):
+            continue
+        stats[key] = score
+        if best is None or best - score >= max(0.5, 0.10 * best):
+            winner, best = (name, candidate), score
+
+    if winner is None or winner[0] == 'gaussian' or 'PSFMGAUS' not in stats:
+        return gaussian, stats
+    name, candidate = winner
+    try:
+        refined = fitpsf(candidate, image, stars, fitradius=fitradius, **fit_options)
+    except (ValueError, RuntimeError, np.linalg.LinAlgError):
+        return gaussian, stats
+    model = refined[0]
+    if not np.all(np.isfinite(model.params)) or (name == 'moffat' and model.params[3] <= 1):
+        return gaussian, stats
+    # An almost constant wing can trade off against the per-star sky in
+    # refinement. Check the refined, sky-free shape against the stack.
+    values = model(*coordinates, pars=[1., *center])
+    flux = np.sum(values)
+    if not np.isfinite(flux) or flux <= 0:
+        return gaussian, stats
+    refined_score = 100 * float(np.sum(np.abs(values / flux - target)))
+    stats['PSFMREF'] = refined_score
+    stats.update(refined[3].meta)
+    unresolved_wing = name == 'penny' and (
+        stats.get('PSFPWCAP', False) or model.params[4] > min(model.radius, fitradius)
+    )
+    if not np.isfinite(refined_score) or (unresolved_wing and refined_score >= stats['PSFMGAUS']):
+        stats['PSFMRWHY'] = 'unconstrained Penny wing'
+        return gaussian, stats
+    stats['PSFMOD'] = name
+    return refined, stats
+
+
+def model_summary(stats):
+    scores = ', '.join(f'{name} {stats[key]:.2f}%'
+                       for name, key in (('Gaussian', 'PSFMGAUS'), ('Moffat', 'PSFMMOFF'),
+                                         ('Penny', 'PSFMPEN')) if key in stats)
+    detail = scores or 'too few usable PSF stars'
+    return f"Automatic PSF selected {stats['PSFMOD']} ({stats['PSFMN']} stack stars): {detail}"
+
+
+def _auto_lookup(psf, fitter, stars, order, korder, *, core=None):
+    """Select a lookup correction by its paired PSF-star residual improvement."""
+    stats = {'PSFLKMOD': 'auto', 'PSFLKUSE': False, 'PSFLKN': 0}
+    if isinstance(psf, models.PSFEmpirical) or psf.haslookup:
+        stats['PSFLKWHY'] = 'existing empirical model'
+        stats['PSFLKUSE'] = psf.haslookup
+        return psf, None, stats
+
+    min_stars = 8 if order == 0 else 20
+    seeds = np.column_stack((stars['amp'], stars['x'], stars['y']))
+    usable = np.all(np.isfinite(seeds), axis=1) & (seeds[:, 0] > 0) & (fitter.starnpix >= 5)
+    if np.count_nonzero(usable) < min_stars:
+        stats['PSFLKWHY'] = 'too few PSF stars'
+        return psf, None, stats
+
+    if order == 1:
+        x, y = models.relcoord(seeds[usable, 1], seeds[usable, 2], fitter.image.shape)
+        design = np.column_stack((np.ones_like(x), x, y, x * y))
+        if np.linalg.matrix_rank(design) < design.shape[1]:
+            stats['PSFLKWHY'] = 'insufficient spatial coverage'
+            return psf, None, stats
+
+    before, _ = _score_psf_stars(psf, fitter, seeds)
+    fitter.cat = stars[usable]
+    builders = (True, False) if order == 0 and korder == 1 else (False,)
+    for detector in builders:
+        fitter.psf = psf.copy()
+        fitter.mklookup(order, korder=korder, detector=detector, core=core if detector else None)
+        candidate = fitter.psf
+        stats['PSFLKBLD'] = 'detector' if detector else 'stack'
+        if isinstance(candidate.lookup, models.CoreLookup):
+            stats['PSFLKBLD'] = 'fine-core'
+        if not np.all(np.isfinite(candidate.lookup._data)):
+            stats['PSFLKWHY'] = 'invalid lookup table'
+            continue
+        after, fit = _score_psf_stars(candidate, fitter, seeds)
+        valid = usable & np.isfinite(before) & np.isfinite(after)
+        stats['PSFLKN'] = int(np.count_nonzero(valid))
+        if stats['PSFLKN'] < min_stars:
+            stats['PSFLKWHY'] = 'too few paired fits'
+            continue
+
+        keep, median_before, median_after, fraction = _psf_score_improves(before[valid], after[valid])
+        stats.update(PSFLKPRE=median_before, PSFLKPOS=median_after, PSFLKFR=fraction)
+        stats.update(PSFLKUSE=keep, PSFLKWHY='improvement' if keep else 'small or inconsistent improvement')
+        if keep:
+            return candidate, fit, stats
+        # Try the aligned estimator when the detector solution clearly
+        # degrades the PSF-star fit. Otherwise the analytic model suffices.
+        if median_after - median_before < max(0.5, 0.10 * median_before):
+            break
+    return psf, None, stats
+
+
+def lookup_summary(stats):
+    detail = stats['PSFLKWHY']
+    if 'PSFLKPRE' in stats:
+        detail = (f"{stats['PSFLKPRE']:.2f}% to {stats['PSFLKPOS']:.2f}% median absolute "
+                  f"residual flux, {stats['PSFLKFR']:.0%} of stars improved")
+    decision = 'kept' if stats['PSFLKUSE'] else 'skipped'
+    return f"Automatic PSF lookup {decision} ({stats['PSFLKN']} paired fits): {detail}"
+
+
 def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei=False,
            allcat=None,maxiter=10,minpercdiff=1.0,reject=False,maxrejiter=3,verbose=False,
-           *, robust=False):
+           *, robust=False, lookup_korder=1, model_auto=False, lookup_core=None):
     """
     Fit PSF model to stars in an image with outlier rejection of badly-fit stars.
 
@@ -1130,7 +1447,17 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
     fitradius : float, table
        The fitting radius.  If none is input then the initial PSF FWHM will be used.
     lookup : boolean, optional
-       Use an empirical lookup table.  Default is False.
+       Use an empirical lookup table. Pass "auto" to keep it only if
+       it improves the residual flux on the PSF stars. Default is False.
+    model_auto : bool, optional
+       Compare Gaussian, Moffat, and Penny on the same PSF stars before
+       considering a lookup. The input PSF must be Gaussian.
+    lookup_core : float, optional
+       Radius in FWHM with full weight for a half-pixel lookup correction.
+       Defaults to None for a uniform one-pixel lookup.
+    lookup_korder : int, optional
+       Lookup interpolation order. Use 1 for bilinear interpolation or 3
+       for a cubic spline. Bilinear is the default.
     lorder : int, optional
        The order of the spatial variations (0=constant, 1=linear).  Default is 0.
     method : str, optional
@@ -1176,6 +1503,23 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
 
     """
 
+    if not isinstance(lookup, (bool, np.bool_)) and lookup != 'auto':
+        raise ValueError('lookup must be True, False, or "auto"')
+    if lookup == 'auto' and lorder not in (0, 1):
+        raise ValueError('automatic lookup requires lorder=0 or 1')
+
+    if lookup_core is not None and (
+        not np.isfinite(lookup_core) or lookup_core <= 0
+        or not lookup or lorder != 0 or lookup_korder != 1
+        or isinstance(psf, models.PSFEmpirical)
+    ):
+        raise ValueError('lookup_core requires a positive radius in FWHM and a constant bilinear lookup on an analytic PSF')
+
+    if model_auto and (type(psf) is not models.PSFGaussian or psf.haslookup):
+        raise ValueError('automatic model selection requires an analytic Gaussian seed')
+    if model_auto and _native_psf_type(psf) is not None:
+        robust = True
+
     t0 = time.time()
     print = utils.getprintfunc() # Get print function to be used locally, allows for easy logging   
 
@@ -1187,6 +1531,9 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
         else:
             fitradius = psf.fwhm()
         
+    if model_auto and auto_fitradius:
+        fitradius = min(psf.radius, 1.75 * fitradius)
+
     # subnei but no allcat input
     if subnei and allcat is None:
         raise ValueError('allcat is needed for PSF neighbor star subtraction')
@@ -1234,7 +1581,8 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
         cube = starcube(psfcat,image,npix=psf.npix,fillvalue=np.nan)
         epsf,nbadstar,rms = mkempirical(cube,order=0)
         epsfim = CCDData(epsf,error=epsf.copy()*0+1,mask=~np.isfinite(epsf))
-        pars,perror,mparams = psf.fit(epsfim,pars=[1.0,psf.npix/2,psf.npix//2],allpars=True)
+        stack_psf = _bounded_penny(psf, fitradius)
+        pars,perror,mparams = stack_psf.fit(epsfim,pars=[1.0,psf.npix/2,psf.npix//2],allpars=True)
         initpar = mparams.copy()
         curpsf = psf.copy()
         curpsf.params = initpar
@@ -1256,7 +1604,10 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
 
         # Update the fitting radius
         if nrejiter>0:
-            fitrad = curpsf.fwhm()
+            if not model_auto:
+                fitrad = curpsf.fwhm()
+            elif auto_fitradius:
+                fitrad = min(curpsf.radius, 1.75 * curpsf.fwhm())
         if verbose:
             print('  Fitting radius = %5.3f' % (fitrad))
                     
@@ -1314,12 +1665,40 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
         
         nrejiter += 1
         
+    outcat.meta.update(pcat.meta)
+    if model_auto:
+        (newpsf, pars, perror, pcat, pf), stats = _select_analytic_psf(
+            (newpsf, pars, perror, pcat, pf), useimage, psfcat, fitrad,
+            method=method, maxiter=maxiter, minpercdiff=minpercdiff, robust=robust,
+        )
+        pf.psf = newpsf.copy()
+        pf.cat = pcat
+        _, rows, fitted = np.intersect1d(outcat['id'], pcat['id'], return_indices=True)
+        for name in pcat.colnames:
+            outcat[name][rows] = pcat[name][fitted]
+        outcat.meta.update(stats)
+        if verbose:
+            print(model_summary(stats))
+
     # Generate an empirical look-up table of corrections
-    if lookup:
+    if lookup == 'auto':
+        newpsf, lookup_fit, stats = _auto_lookup(newpsf, pf, pcat, lorder, lookup_korder, core=lookup_core)
+        outcat.meta.update(stats)
+        if lookup_fit is not None:
+            valid = np.flatnonzero(np.isfinite(lookup_fit[:, 0]))
+            _, out_rows, fit_rows = np.intersect1d(outcat['id'], pcat['id'][valid],
+                                                  return_indices=True)
+            for j, name in enumerate(('amp', 'x', 'y', 'rms', 'chisq')):
+                outcat[name][out_rows] = lookup_fit[valid[fit_rows], j]
+        if verbose:
+            print(lookup_summary(stats))
+    elif lookup:
         if verbose:
             print('Making empirical lookup table with order='+str(lorder))
 
-        pf.mklookup(lorder)
+        pf.psf = newpsf.copy()
+        pf.cat = pcat
+        pf.mklookup(lorder, korder=lookup_korder, core=lookup_core)
         # Fit the stars again and get new RMS values
         xdata = np.arange(pf.ntotpix)
         out = pf.model(xdata,*pf.psf.params)

@@ -381,3 +381,71 @@ def test_adaptive_sky_pauses_and_resumes_after_model_change(monkeypatch):
     )
     assert fixed.meta["sky_refresh_sweeps"] == [2, 4, 6, 8, 10]
     assert adaptive.meta["sky_refresh_sweeps"] == [2, 4, 8, 10]
+
+
+@pytest.mark.parametrize("spatial,empirical,fine_core", [
+    (False, False, False), (True, False, False), (False, True, False),
+    (True, True, False), (False, False, True),
+])
+def test_native_sequential_bilinear_lookup(monkeypatch, spatial, empirical, fine_core):
+    from prometheus import groupfit_cpp
+
+    if not groupfit_cpp.sequential_bilinear_lookup:
+        pytest.skip("C++ sequential lookup fitting is unavailable")
+    psf = models.PSFGaussian([1.2, 1.45, 0.13], npix=15, binned=spatial)
+    ytab, xtab = np.mgrid[-7:8, -7:8]
+    correction = 0.14 * xtab * np.exp(-(xtab**2 + ytab**2) / 3.5)
+    if empirical:
+        correction += psf(xtab, ytab, [1., 0., 0.])
+    data = np.stack((correction, correction / 10, -correction / 12,
+                     correction / 15), axis=-1) if spatial else correction
+    psf.lookup = models.PSFEmpirical(data, imshape=(36, 40), lookup=True, korder=3)
+    assert not groupfit_cpp.supports_sequential_fit(psf)
+    table = models.PSFEmpirical(data, imshape=(36, 40), lookup=not empirical)
+    if empirical:
+        psf = table
+    else:
+        psf.lookup = table
+    if fine_core:
+        if not groupfit_cpp.fine_core_lookup:
+            pytest.skip("C++ fine-core lookup is unavailable")
+        fy, fx = np.mgrid[-6:7, -6:7] * .5
+        fine = .08 * (fy + fx) * np.exp(-(fx**2 + fy**2) / 4)
+        psf.lookup = models.CoreLookup(data, fine, 1.5, 3.)
+    assert groupfit_cpp.supports_sequential_fit(psf)
+
+    y, x = np.mgrid[:36, :40]
+    stars = np.array([[92., 14.27, 13.38], [65., 17.61, 14.12], [70., 28.64, 25.24]])
+    image_data = 30. + sum(psf(x, y, star) for star in stars)
+    image = CCDData(image_data, error=np.ones_like(image_data), mask=(x == 14) & (y == 14))
+    cat = Table({"amp": stars[:, 0] * 0.85,
+                 "x": stars[:, 1] + 0.23, "y": stars[:, 2] - 0.17})
+
+    def run():
+        return allfit.fit(psf, image, cat, method="sequential", fitradius=4,
+                          maxiter=40, minpercdiff=0.001, reskyiter=0, nofreeze=True)
+
+    def unexpected_python_sweep(*args, **kwargs):
+        pytest.fail("A bilinear lookup must stay in the native sweep")
+
+    with monkeypatch.context() as native:
+        native.setattr(allfit._SequentialFitter, "_sweep_python", unexpected_python_sweep)
+        result, model, _ = run()
+    monkeypatch.setattr(groupfit_cpp, "sequential_bilinear_lookup", False)
+    reference, reference_model, _ = run()
+    for name, truth, atol in zip(("amp", "x", "y"), stars.T, (0.1, 0.002, 0.002)):
+        np.testing.assert_allclose(result[name], truth, atol=atol)
+        np.testing.assert_allclose(result[name], reference[name], atol=atol)
+    if not empirical:
+        for row in result:
+            grid_y, grid_x = np.mgrid[-8:9, -8:9]
+            grid_x = grid_x + int(np.round(row['x']))
+            grid_y = grid_y + int(np.round(row['y']))
+            pars = [1., row['x'], row['y']]
+            with_lookup = psf(grid_x, grid_y, pars=pars)
+            analytic = psf(grid_x, grid_y, pars=pars, nolookup=True)
+            expected = psf.flux() + np.sum(with_lookup - analytic)
+            np.testing.assert_allclose(row['flux'], expected * row['amp'], rtol=1e-12)
+            np.testing.assert_allclose(row['flux_error'], expected * row['amp_error'], rtol=1e-12)
+    assert np.all(np.isfinite(result["amp_error"]))
+    np.testing.assert_allclose(model.data[~image.mask], reference_model.data[~image.mask], atol=0.1)

@@ -1,15 +1,16 @@
 import os
-import errno
+import pickle
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import numpy as np
-import time
-from astropy.coordinates import SkyCoord
+from astropy.coordinates import SkyCoord, search_around_sky
 from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.time import Time
-from astropy.table import Table,vstack,hstack
+from astropy.table import Table
 from scipy import optimize
 import astropy.units as u
-from . import groupfit, allfit, models, groupfit_cpp, leastsquares as lsq, utils
+from . import models, groupfit_cpp, leastsquares as lsq, utils
 from .ccddata import CCDData
 
 try:
@@ -22,11 +23,16 @@ try:
 except ImportError:
     forced_recenter_f32 = forced_recenter_f64 = None
 
+try:
+    from ._models_cpp import forced_bilinear_lookup
+except ImportError:
+    forced_bilinear_lookup = False
+
 # ALLFRAME-like forced photometry
 
 # also see multifit.py
 
-def getimageinfo(files):
+def getimageinfo(files, verbose=True):
     """
     Gather information about the images.
 
@@ -53,7 +59,8 @@ def getimageinfo(files):
     iminfo = []
     nfiles = len(files)
     for i in range(nfiles):
-        print('Image {:d}  {:s}'.format(i+1,files[i]))
+        if verbose:
+            print('Image {:d}  {:s}'.format(i+1,files[i]))
         if os.path.exists(files[i])==False:
             print(files[i],' not found')
             continue
@@ -70,13 +77,13 @@ def getimageinfo(files):
         psf1 = models.read(prfile,4)
         dateobs = head1['DATE-OBS']
         jd = Time(dateobs).jd
-        exptime = head1.get('exptime')
-        filt = head1.get('filter')
+        exptime = head1.get('exptime', 1.0)
+        filt = '_'.join(head1.get('filter', 'unknown').split())
         nx = head1['NAXIS1']
         ny = head1['NAXIS2']        
         cencoo = wcs1.pixel_to_world(nx//2,ny//2)
         vra,vdec = wcs1.wcs_pix2world([0,nx-1,nx-1,0],[0,0,ny-1,ny-1],0)        
-        iminfo.append({'file':files[i],'residfile':files[i].replace('.fits','_resid.npy'),
+        iminfo.append({'file':files[i],
                        'header':head1,'dateobs':dateobs,'jd':jd,'exptime':exptime,'filter':filt,
                        'nx':nx,'ny':ny,'wcs':wcs1,'cenra':cencoo.ra.deg,'cendec':cencoo.dec.deg,
                        'vra':vra,'vdec':vdec,'table':tab1,'psf':psf1,'startmeas':-1,'nmeas':-1,
@@ -111,69 +118,38 @@ def makemastertab(images,dcr=1.0,mindet=2):
 
     """
 
-    nimages = len(images)
-
-    objdt = [('objid',int),('ra',float),('dec',float),('amp',float),
-             ('flux',float),('nmeas',int)]
-    
-    # Loop over the images
-    for i in range(nimages):
-        tab1 = images[i]['table']
-        tab1['objid'] = -1
-        tab1['ra'].unit = None   # no units
-        tab1['dec'].unit = None        
-        # First catalog
-        if i==0:
-            tab1['objid'] = np.arange(len(tab1))+1
-            meas = tab1.copy()
-            obj = Table(np.zeros(len(meas),dtype=np.dtype(objdt)))
-            for c in ['ra','dec']: obj[c] = meas[c]
-            obj['nmeas'] = 1
-        # 2nd and later catalog, need to crossmatch
-        else:
-            # Cross-match
-            from dlnpyutils import coords
-
-            ind1,ind2,dist = coords.xmatch(obj['ra'],obj['dec'],
-                                           tab1['ra'],tab1['dec'],dcr,unique=True)
-            # Some matches
-            if len(ind1)>0:
-                tab1['objid'][ind2] = obj['objid'][ind1]
-                obj['nmeas'][ind1] += 1
-            # Some left, add them to object table
-            if len(ind1) < len(tab1):
-                leftind = np.arange(len(tab1))
-                leftind = np.delete(leftind,ind2)
-                tab1['objid'][leftind] = np.arange(len(leftind))+len(obj)+1
-                meas = vstack((meas,tab1))
-                newobj = Table(np.zeros(len(leftind),dtype=np.dtype(objdt)))
-                for c in ['ra','dec']: newobj[c] = tab1[leftind][c]
-                newobj['nmeas'] = 1
-                obj = vstack((obj,newobj))
-
-    # Get mean ra, dec and flux from the measurements
-    measindex = utils.create_index(meas['objid'])
-    obj['flux'] = 0.0
-    for i in range(len(measindex['value'])):
-        objid = measindex['value'][i]
-        ind = measindex['index'][measindex['lo'][i]:measindex['hi'][i]+1]
-        nind = len(ind)
-        obj['ra'][objid-1] = np.mean(meas['ra'][ind])
-        obj['dec'][objid-1] = np.mean(meas['dec'][ind])
-        obj['amp'][objid-1] = np.mean(meas['psfamp'][ind])
-        obj['flux'][objid-1] = np.mean(meas['psfflux'][ind])
-
-    # Impose minimum number of detections
+    master = Table(names=('ra', 'dec', 'amp', 'flux', 'nmeas'),
+                   dtype=(float, float, float, float, int))
+    for image in images:
+        cat = image['table']
+        observed = SkyCoord(cat['ra'], cat['dec'], unit='deg')
+        matched = np.zeros(len(cat), dtype=bool)
+        if len(master) and len(cat):
+            known = SkyCoord(master['ra'], master['dec'], unit='deg')
+            source, detection, separation, _ = search_around_sky(known, observed, dcr*u.arcsec)
+            used = np.zeros(len(master), dtype=bool)
+            for j in np.argsort(separation):
+                m, k = source[j], detection[j]
+                if used[m] or matched[k]:
+                    continue
+                used[m] = matched[k] = True
+                n = master['nmeas'][m] + 1
+                east, north = known[m].spherical_offsets_to(observed[k])
+                center = known[m].spherical_offsets_by(east / n, north / n)
+                master['ra'][m], master['dec'][m] = center.ra.deg, center.dec.deg
+                for dest, src in (('amp', 'psfamp'), ('flux', 'psfflux')):
+                    master[dest][m] += (cat[src][k] - master[dest][m]) / n
+                master['nmeas'][m] = n
+        for k in np.flatnonzero(~matched):
+            master.add_row((observed.ra.deg[k], observed.dec.deg[k],
+                            cat['psfamp'][k], cat['psfflux'][k], 1))
     if mindet is not None:
-        gdobj, = np.where(obj['nmeas'] >= mindet)
-        if len(gdobj)==0:
-            print('No objects passed the minimum number of detections threshold of '+str(mindet))
-            return []
-        obj = obj[gdobj]
+        master = master[master['nmeas'] >= mindet]
+    master['objid'] = np.arange(1, len(master) + 1)
+    return master
 
-    return obj
 
-def initialize_catalogs(iminfo,mastertab):
+def initialize_catalogs(iminfo,mastertab,verbose=True):
     """
     Initialize the object and measurement array.
 
@@ -213,12 +189,14 @@ def initialize_catalogs(iminfo,mastertab):
     objtab['objid'] = np.arange(nobj)+1
     objtab['cenra0'] = objtab['ra'].copy()  # initial coordinates
     objtab['cendec0'] = objtab['dec'].copy()
-    objtab['cenra'] = objtab['ra'].copy()
-    objtab['cendec'] = objtab['dec'].copy()    
+    objtab['cenra'] = np.asarray(objtab['ra'], dtype=float)
+    objtab['cendec'] = np.asarray(objtab['dec'], dtype=float)
     objtab['cenpmra'] = 0.0
     objtab['cenpmdec'] = 0.0
     objtab['nmeas'] = 0
     objtab['converged'] = False
+    objtab['niter'] = 0
+    objtab['pm_fitted'] = False
     objtab['chisq'] = np.nan
     
     # Initial master list coordinates
@@ -231,7 +209,8 @@ def initialize_catalogs(iminfo,mastertab):
         iminfo[i]['startmeas'] = meascount
         iminfo[i]['nmeas'] = np.sum(isin)
         meascount += iminfo[i]['nmeas']
-        print('Image {:d} - {:d} stars overlap'.format(i+1,np.sum(isin)))
+        if verbose:
+            print('Image {:d} - {:d} stars overlap'.format(i+1,np.sum(isin)))
         
     # Initialize the measurement table
     dt = [('objid',int),('objindex',int),('imindex',int),('jd',float),
@@ -256,8 +235,10 @@ def initialize_catalogs(iminfo,mastertab):
             meascount += nisin
 
     # Create object index into measurement table
-    oindex = utils.create_index(meastab['objindex'])
     objindex = nobj*[[]]  # initialize index with empty list for each object
+    if not len(meastab):
+        return objtab, meastab, objindex, iminfo
+    oindex = utils.create_index(meastab['objindex'])
     for i in range(len(oindex['value'])):
         ind = oindex['index'][oindex['lo'][i]:oindex['hi'][i]+1]
         objindex[oindex['value'][i]] = ind    # value is the index in objtab
@@ -345,16 +326,19 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     wt = 1.0/np.maximum(err,1)**2  # weights
     skyim = im.sky[bbox.slices]
 
-    xc -= bbox.ixmin  # offset for the subimage
-    yc -= bbox.iymin
-    X -= bbox.ixmin
-    Y -= bbox.iymin
-    if bounds is not None:
-        bounds[0][1] -= bbox.ixmin  # lower
-        bounds[0][2] -= bbox.iymin
-        bounds[1][1] -= bbox.ixmin  # upper
-        bounds[1][2] -= bbox.iymin
-        
+    table_psf = psf if isinstance(psf, models.PSFEmpirical) else psf.lookup
+    spatial = isinstance(table_psf, models.PSFEmpirical) and table_psf.order == 1
+    if not spatial:
+        xc -= bbox.ixmin
+        yc -= bbox.iymin
+        X -= bbox.ixmin
+        Y -= bbox.iymin
+        if bounds is not None:
+            bounds[0][1] -= bbox.ixmin
+            bounds[0][2] -= bbox.iymin
+            bounds[1][1] -= bbox.ixmin
+            bounds[1][2] -= bbox.iymin
+
     xdata = np.vstack((X.ravel(), Y.ravel()))        
     #sky = np.median(skyim)
     sky = 0.0
@@ -371,7 +355,10 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     
     # Make bounds
     if bounds is None:
-        bounds = psf.mkbounds(initpar,flux.shape)
+        bounds = psf.mkbounds(initpar, flux.shape)
+        if spatial:
+            bounds[0][1:3] += [bbox.ixmin, bbox.iymin]
+            bounds[1][1:3] += [bbox.ixmin, bbox.iymin]
     # Not fitting centroids
     if recenter==False:
         bounds[0][1] = initpar[1]-1e-7
@@ -445,7 +432,7 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     return newamp,newamp_error,deltax,deltay,chisq,npix
 
 
-def _solve_native(psf, resid, meastab, fitradius, recenter):
+def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
     data = resid.data
     if data.dtype == np.float64:
         kernel = forced_recenter_f64 if recenter else forced_amplitudes_f64
@@ -453,8 +440,9 @@ def _solve_native(psf, resid, meastab, fitradius, recenter):
         kernel = forced_recenter_f32 if recenter else forced_amplitudes_f32
     else:
         return None
-    psf_type = groupfit_cpp._psf_types().get(type(psf))
-    if (kernel is None or psf_type is None or psf.haslookup or psf.verbose
+    native = groupfit_cpp.native_psf(psf, forced_bilinear_lookup)
+    if (kernel is None or native is None
+            or (old_positions is not None and not forced_bilinear_lookup)
             or not data.flags.writeable or getattr(resid, '_error', None) is None
             or getattr(resid, '_sky', None) is None):
         return None
@@ -471,9 +459,15 @@ def _solve_native(psf, resid, meastab, fitradius, recenter):
     if not stars.size:
         return out, resid
     weights = 1.0 / np.maximum(resid.error, 1)**2
+    psf_type, osamp, lookup_args = native
+    if old_positions is not None or len(lookup_args) > 4:
+        coarse = lookup_args[:4] or (np.empty(0), 0, 0, 0.0)
+        previous = np.empty(0) if old_positions is None else old_positions
+        lookup_args = (*coarse, previous, *lookup_args[4:])
     fitted = kernel(
         data, weights, meastab['x'], meastab['y'], meastab['amp'], stars,
-        fitradius, psf_type, psf.params, psf.radius, 4 if psf.binned is True else 1,
+        fitradius, psf_type, psf.params, psf.radius, osamp,
+        *lookup_args,
     )
     if fitted is None:
         return None
@@ -529,10 +523,6 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     nmeas = len(meastab)
     out = meastab.copy()
 
-    # Have a version here that fits all simultaneously
-    # use groupfit
-    #gf = groupfit.GroupFitter(psf,image,meastab,fitradius=fitradius,verbose=(verbose>=2)) 
-    
     # Loop over the stars
     for i in range(nmeas):
 
@@ -568,85 +558,44 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     return out,resid
 
 
-def update_object(objtab,meastab,objindex,refepoch,fitpm=False,minfitpm=10,mindeltat=1000):
-    """
-    Determine the mean coordinates and proper motions of objects:
+def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
+                  minfitpm=3, mindeltat=365.25):
+    """Combine image centroid corrections in the reference sky tangent plane."""
+    for i, indices in enumerate(objindex):
+        meas = meastab[indices]
+        valid = ((meas['npix'] > 0) & (meas['amp'] > 0)
+                 & np.isfinite(meas['dra']) & np.isfinite(meas['ddec'])
+                 & np.isfinite(meas['amp_error']) & (meas['amp_error'] > 0))
+        meas = meas[valid]
+        if not len(meas):
+            continue
 
-    Parameters
-    ----------
-    objtab : table
-       Catalog of unique objects.
-    meastab : table
-       Catalog of individual measurements.  This should contain the
-        updated ra/dec and dra/ddec from the last round of fitting
-        sources in the images.
-    objindex : list
-       List of measurement indices for each object.
-    refepoch : Time object
-       The reference time to use.  Should be an astropy Time object.
-    fitpm : boolean, optional
-       Fit proper motions as well as central positions.
-         Default is False.
-    minfitpm : int, optional
-       Minimum number of measurements needed to fit proper motion.
-         Default is 10.
-    mindeltat : float, optional
-       Minimum time baseline of measurements needed to fit proper motion.
-         Default is 1000 days.
-
-    Returns
-    -------
-    objtab : table
-       Catalog of unique objects with cenra/cendec and pmra/pmdec updated.
-
-    Example
-    -------
-
-    objtab = update_object(objtab,meastab,objindex)
-
-    """
-
-    # Loop over object and calculate coordinate and proper motion corrections
-    nobj = len(objtab)
-    for i in range(nobj):
-        cosdec = np.cos(np.deg2rad(objtab['cendec'][i]))
-        measind = objindex[i]
-        meas1 = meastab[measind]
-        jd0 = np.min(meas1['jd'])
-        jd = meas1['jd']-jd0
-        ra = meas1['ra']+meas1['dra']     # both in degrees
-        dec = meas1['dec']+meas1['ddec']
-        objtab['chisq'][i] = np.mean(meas1['chisq'])
-        # Fit proper motions
-        if fitpm and len(ra)>minfitpm and (np.max(jd)-np.min(jd)>mindeltat):
-            # Perform linear fit
-            # USE ROBUST WEIGHTED LINEAR FIT
-            from dlnpyutils import robust
-
-            racoef = robust.linefit(jd,ra)
-            deccoef = robust.linefit(jd,dec)
-            # Get coordinate at the reference epoch
-            refra = np.polyval(racoef,refepoch.jd-jd0)
-            refdec = np.polyval(deccoef,refepoch.jd-jd0)
-            # Calculate new proper motion
-            pmra = racoef[0] * (3600*1e3)*365.2425      # convert slope from deg/day to mas/yr
-            pmra *= cosdec                              # multiply by cos(dec) for true angle
-            pmdec = deccoef[0] * (3600*1e3)*365.2425
-            # update object cenra, cendec, cenpmra, cenpmdec
-            objtab['cenra'][i] = refra
-            objtab['cendec'][i] = refdec
-            objtab['cenpmra'][i] = pmra
-            objtab['cenpmdec'][i] = pmdec
-        # Only fit central coordinates
+        objtab['chisq'][i] = np.mean(meas['chisq'])
+        years = (meas['jd'] - refepoch.jd) / 365.25
+        origin = SkyCoord(objtab['cenra'][i], objtab['cendec'][i], unit='deg')
+        revised = SkyCoord(meas['ra'] + meas['dra'], meas['dec'] + meas['ddec'],
+                           unit='deg')
+        east, north = origin.spherical_offsets_to(revised)
+        offsets = np.column_stack((east.mas, north.mas))
+        # Flux S/N approximates centroid precision for similar PSFs.
+        weight = np.clip(meas['amp'] / meas['amp_error'], 1.0, 1e4)**2
+        use_motion = (fitpm and len(np.unique(meas['jd'])) >= minfitpm
+                      and np.ptp(meas['jd']) >= mindeltat)
+        if use_motion:
+            design = np.column_stack((np.ones(len(years)), years))
+            scale = np.sqrt(weight)
+            position, motion = np.linalg.lstsq(
+                design * scale[:, None], offsets * scale[:, None], rcond=None
+            )[0]
         else:
-            # USE ROBUST WEIGHTED MEAN
-            refra = np.mean(ra)
-            refdec = np.mean(dec)
-            objtab['cenra'][i] = refra
-            objtab['cendec'][i] = refdec
+            position = np.average(offsets, weights=weight, axis=0)
+            motion = (0.0, 0.0)
 
-    #import pdb; pdb.set_trace()
-            
+        center = origin.spherical_offsets_by(position[0] * u.mas, position[1] * u.mas)
+        objtab['cenra'][i] = center.ra.deg
+        objtab['cendec'][i] = center.dec.deg
+        objtab['cenpmra'][i], objtab['cenpmdec'][i] = motion
+        objtab['pm_fitted'][i] = use_motion
     return objtab
 
 
@@ -692,7 +641,9 @@ def make_magnitudes(meastab,iminfo,zeropoint=25.0):
         mag = -2.5*np.log10(np.maximum(flux,1e-10))+zeropoint
         mag += 2.5*np.log10(exptime)
         flux_error = meastab[msbeg:msend]['fluxerr']
-        mag_error = (2.5/np.log(10))*(flux_error/flux)
+        mag_error = np.full(len(flux), np.inf)
+        np.divide((2.5 / np.log(10)) * flux_error, flux, out=mag_error,
+                  where=(flux > 0) & (flux_error > 0))
         meastab['mag'][msbeg:msend] = mag
         meastab['magerr'][msbeg:msend] = mag_error        
 
@@ -732,25 +683,15 @@ def compute_image_coordinates(objtab,wcs,imtime,refepoch):
 
     """
 
-    # Calculate x/y position for each object in this image
-    # using the current best overall on-sky position
-    # and proper motion
-    # Need to convert celestial values to x/y position in
-    # the image using the WCS.
-    coo = SkyCoord(ra=objtab['cenra']*u.deg,dec=objtab['cendec']*u.deg,
-                   pm_ra_cosdec=objtab['cenpmra']*u.mas/u.year,
-                   pm_dec=objtab['cenpmdec']*u.mas/u.year,
-                   obstime=refepoch,frame='icrs')
-            
-    # Use apply_space_motion() method to get coordinates for the
-    #  epoch of this image
-    newcoo = coo.apply_space_motion(imtime)
-    ra = newcoo.ra.deg
-    dec = newcoo.dec.deg            
-            
-    # Now convert to X/Y coordinates in this image
-    x,y = wcs.world_to_pixel(newcoo)
-    
+    years = (imtime.jd - refepoch.jd) / 365.25
+    center = SkyCoord(objtab['cenra'], objtab['cendec'], unit='deg')
+    position = center.spherical_offsets_by(
+        np.asarray(objtab['cenpmra']) * years * u.mas,
+        np.asarray(objtab['cenpmdec']) * years * u.mas,
+    )
+    ra, dec = position.ra.deg, position.dec.deg
+    x, y = wcs.world_to_pixel(position)
+
     return ra,dec,x,y
     
 def average_photometry(objtab,meastab,objindex,iminfo):
@@ -807,7 +748,9 @@ def average_photometry(objtab,meastab,objindex,iminfo):
         msbeg = iminfo[i]['startmeas']
         msend = msbeg + iminfo[i]['nmeas']
         meas1 = meastab[msbeg:msend]
-        # Add up the flux for this filter for all coverage objects
+        usable = np.isfinite(meas1['magerr'])
+        meas1 = meas1[usable]
+        # Add up the flux for this filter for all usable measurements
         #   meastab has "objid" which we can use as an index into objtab and totalwt/totalfluxwt/ndet
         totalwt[meas1['objid']-1,ufiltind] += 1.0/meas1['magerr']**2
         totalfluxwt[meas1['objid']-1,ufiltind] += 2.5118864**meas1['mag'] * (1.0/meas1['magerr']**2)
@@ -826,411 +769,147 @@ def average_photometry(objtab,meastab,objindex,iminfo):
 
     return objtab
 
-def check_convergence(objtab,meastab,objindex,last_obj,niter,fitpm=True):
-    """
-    Check for convergence of individual stars or all stars.
-
-    Parameters
-    ----------
-    objtab : table
-       Catalog of unique objects.
-    meastab : table
-       Catalog of individual measurements.  This should contain the
-        final fluxes and "mag" from make_magnitudes().
-    objindex : list
-       List of measurement indices for each object.
-    last_obj : table
-       Object values from the last iteration.
-    niter : int
-       Iteration number.
-    fitpm : boolean, optional
-       Fit proper motions as well as central positions.
-         Default is True.
-
-    Results
-    -------
-    objtab : table
-       Catalog of unique objects.
-    meastab : table
-       Catalog of individual measurements.  This should contain the
-        final fluxes and "mag" from make_magnitudes().
-    flag : int
-       Flag indicating the convergence.
-
-    Example
-    -------
-
-    objtab,meastab,flag = check_convergence(objtab,meastab,objindex)
-
-    """
-
-    orig_converged = objtab['converged']
-    
-    # Check of object cenra/cendec/cenpmra/cenpmdec changed
-    #  or the measurement dx/dy values
-    dra = objtab['cenra']-last_obj['cenra']
-    dra *= 3600 * np.cos(np.deg2rad(objtab['dec']))
-    ddec = objtab['cendec']-last_obj['cendec']
-    ddec *= 3600
-    if fitpm:
-        dpmra = objtab['cenpmra']-last_obj['cenpmra']
-        dpmdec = objtab['cenpmdec']-last_obj['cenpmdec']
-    else:
-        dpmra = np.zeros(len(objtab))
-        dpmdec = np.zeros(len(objtab))        
-    # Check differences in chisq values        
-    dchisq = objtab['chisq']-last_obj['chisq']
-
-    converged = ((np.abs(dra)<1e-2) & (np.abs(ddec)<1e-2) & (np.abs(dpmra)<1e-3) &
-                 (np.abs(dpmdec)<1e-3))
-    #& (np.abs(dchisq)<0.001))
-    
-    objtab['converged'] = converged
-
-    # Newly converged, at iteration
-    new_converged = (orig_converged==False) & (converged==True)
-    objtab['niter'][new_converged] = niter
-    
-        
-    ## Object loop
-    #nobj = len(objtab)
-    #for i in range(nobj):
-    #    measind = objindex[i]
-    #    meas1 = meastab[measind]
-    #
-    #    # Check of object cenra/cendec/cenpmra/cenpmdec changed
-    #    #  or the measurement dx/dy values
-    #    dra = objtab['cenra'][i]-last_obj['cenra'][i]
-    #    ddec = objtab['cendec'][i]-last_obj['cendec'][i]
-    #    if fitpm:
-    #        dpmra = objtab['cenpmra'][i]-last_obj['cenpmra'][i]
-    #        dpmdec = objtab['cenpmdec'][i]-last_obj['cenpmdec'][i]
-    #
-    #    # Measurement differences
-    #    dx = meas1['dx']
-    #    dy = meas1['dy']
-    #
-    #    # Check differences in chisq values
-            
-    #import pdb; pdb.set_trace()
-
-    return objtab,meastab
-
-def forced(files,mastertab=None,fitpm=True,refepoch=None,maxiter=50,verbose=True):
-    """
-    ALLFRAME-like forced photometry.
-
-    Parameters
-    ----------
-    files : list
-       List of image filenames.
-    mastertab : table
-       Master table of objects.
-    fitpm : boolean, optional
-       Fit proper motions as well as central positions.
-         Default is True.
-    refepoch : Time object, optional
-       The reference time to use.  Should be an astropy Time object.
-         By default, the mean JD of all images is used.
-    maxiter : int, optional
-       Maximum iterations.  Default is 50.
-    verbose : bool, optional
-       Verbose output to the screen.  Default is False.
-
-    Returns
-    -------
-    obj : table
-       Table of unique objects and their mean coordinates and
-         proper motions.
-    meas : table
-       Table of individiual measurements.
-
-    Example
-    -------
-
-    obj,meas = forced(files)
-
-    """
-
-    from dlnpyutils import utils as dln
-
-    t0 = time.time()
-    
-    # fit proper motions as well
-    # don't load all the data at once, only what you need
-    #   maybe use memory maps
-
-    # The default behavior of fits.open() is to use memmap=True
-    # and only load the data into physical memory when it is accessed
-    # e.g. hdu[0].data.
-    # after closing the hdu you still need to delete the data i.e.
-    # del hdu[0].data, because there's still a memory map open.
-
-    # I created a function in utils.refresh_mmap() that you can give
-    # an open HDUList() and it will refresh the mmap and free up the
-    # virtual memory.
-    
-    nfiles = len(files)
-    print('Running forced photometry on {:d} images'.format(nfiles))
-
-
-    # Do NOT load all of the images at once, only the headers and WCS objects
-    # load the PSF and object catalog from the _prometheus.fits file
-    # run prometheus if the _prometheus.fits file does not exist
-    
-    # Load images headers and WCS
-    print('Loading image headers, WCS, and catalogs')
-    iminfo = getimageinfo(files)
-    nimages = len(iminfo)
-    if nimages==0:
-        print('No images to process')
+def _fit_exposure(info, statefile, objects, measurements, refepoch, recenter):
+    """Update one residual image and record independent centroid corrections."""
+    if not len(measurements):
         return
-    
-    # Load the master star table if necessary
-    if mastertab is not None:
-        if isinstance(mastertab,str):
-            if os.path.exists(mastertab)==False:
-                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), mastertab)
-            mastertab_filename = mastertab
-            mastertab = Table.read(mastertab_filename)
-    # No master star table input, make one from the
-    #  individual catalogs
+    psf, wcs = info['psf'], info['wcs']
+    if statefile.exists():
+        with statefile.open('rb') as state:
+            residual = pickle.load(state)
     else:
-        print('Creating master list')
+        residual = CCDData.read(info['file'])
+        _ = residual.error
+        residual.data[:] -= residual.sky
+
+    epoch = Time(info['jd'], format='jd')
+    ra, dec, x, y = compute_image_coordinates(objects, wcs, epoch, refepoch)
+    old_positions = np.column_stack((measurements['x'], measurements['y']))
+    proposed = measurements.copy()
+    proposed['x'][:], proposed['y'][:] = x, y
+    # Cache the fitting radius per exposure. Empirical FWHM requires evaluating
+    # the PSF stamp and tracing its half-maximum contour.
+    if 'fitradius' not in info:
+        info['fitradius'] = 0.5 * psf.fwhm()
+    fitradius = info['fitradius']
+    native = _solve_native(psf, residual, proposed, fitradius, recenter, old_positions)
+    if native is not None:
+        result, residual = native
+    else:
+        ny, nx = residual.shape
+        inside = (x >= 0) & (x < nx) & (y >= 0) & (y < ny)
+        moved = ((measurements['amp'] > 0)
+                 & ((measurements['x'] != x) | (measurements['y'] != y)))
+        if np.any(moved):
+            psf.add(residual.data, measurements[moved], nocopy=True)
+        active_moved = moved & inside
+        if np.any(active_moved):
+            psf.sub(residual.data, proposed[active_moved], nocopy=True)
+        result = proposed
+        for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
+            result[name][~inside] = 0
+        if np.any(inside):
+            active, residual = solve(psf, residual, proposed[inside],
+                                     fitradius=fitradius, recenter=recenter)
+            result[inside] = active
+    measurements['ra'][:], measurements['dec'][:] = ra, dec
+    measurements['x'][:], measurements['y'][:] = x, y
+    measurements['damp'][:] = result['amp'] - measurements['amp']
+    for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
+        measurements[name][:] = result[name]
+    revised = wcs.pixel_to_world(x + result['dx'], y + result['dy'])
+    measurements['dra'][:] = (revised.ra.deg - ra + 180.0) % 360.0 - 180.0
+    measurements['ddec'][:] = revised.dec.deg - dec
+    with statefile.open('wb') as state:
+        pickle.dump(residual, state, protocol=pickle.HIGHEST_PROTOCOL)
+
+
+def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
+           verbose=True, *, minfitpm=3, mindeltat=365.25,
+           position_tolerance=0.001, flux_tolerance=0.001):
+    """Fit shared sky positions and independent fluxes across FITS exposures.
+
+    With fitpm=True, fit linear tangential proper motion for sources measured
+    at minfitpm or more distinct epochs spanning mindeltat days. The default
+    reference epoch is the mean observation date. Position convergence is
+    measured in arcseconds across the observing span. Flux convergence is
+    measured relative to amplitude or its uncertainty, whichever is larger.
+
+    Returns the source catalog and the per-exposure measurement table.
+    """
+    if maxiter < 1 or minfitpm < 2 or not np.isfinite(mindeltat) or mindeltat < 0:
+        raise ValueError('maxiter must be positive, minfitpm >= 2 and mindeltat >= 0')
+    if not (0 < position_tolerance < np.inf and 0 < flux_tolerance < np.inf):
+        raise ValueError('position_tolerance and flux_tolerance must be positive and finite')
+    iminfo = getimageinfo([os.fspath(file) for file in files], verbose=verbose)
+    if not iminfo:
+        raise ValueError('No images with companion Prometheus files to process')
+    if mastertab is None:
         mastertab = makemastertab(iminfo)
-    nobj = len(mastertab)
-    print('Master list has {:d} stars'.format(nobj))
-        
-    # Make sure we have the necessary columns
-    for c in mastertab.colnames: mastertab[c].name = c.lower()
-    if 'ra' not in mastertab.colnames or 'dec' not in mastertab.colnames:
+    elif isinstance(mastertab, (str, os.PathLike)):
+        mastertab = Table.read(mastertab)
+    mastertab = mastertab.copy()
+    mastertab.rename_columns(mastertab.colnames, [name.lower() for name in mastertab.colnames])
+    if not {'ra', 'dec'}.issubset(mastertab.colnames):
         raise ValueError('ra and dec columns must exist in mastertab')
+    objects, measurements, indices, iminfo = initialize_catalogs(iminfo, mastertab, verbose=verbose)
+    dates = np.array([info['jd'] for info in iminfo])
+    if refepoch is None:
+        refepoch = Time(dates.mean(), format='jd')
+    elif not isinstance(refepoch, Time) or not refepoch.isscalar:
+        raise ValueError('refepoch must be a scalar astropy Time object')
+    objects.meta['refepoch_jd'] = float(refepoch.jd)
+    span = np.max(np.abs(dates - refepoch.jd)) / 365.25
 
-    # Initialize the array of positions and proper motions
-    objtab,meastab,objindex,iminfo = initialize_catalogs(iminfo,mastertab)
-    
-    # Initial master list coordinates
-    coo0 = SkyCoord(ra=objtab['cenra']*u.deg,dec=objtab['cendec']*u.deg,frame='icrs')
-    
-    # Some stars have zero measurements
-    zeromeas, = np.where(objtab['nmeas']==0)
-    if len(zeromeas)>0:
-        print('{:d} objects have zero measurements'.format(len(zeromeas)))
+    settled = False
+    with TemporaryDirectory(prefix='prometheus-forced-') as directory:
+        for iteration in range(maxiter + 2):
+            final = iteration > maxiter or settled
+            for i, info in enumerate(iminfo):
+                start = info['startmeas']
+                rows = measurements[start:start + info['nmeas']]
+                _fit_exposure(info, Path(directory) / f'{i}.pickle',
+                              objects[rows['objindex']], rows, refepoch,
+                              recenter=iteration > 0 and not final)
+            if final:
+                break
+            if iteration == 0:
+                continue
 
-    # Reference epoch
-    if refepoch is not None:
-        if isinstance(refepoch,Time)==False:
-            raise ValueError('refepoch must be an astropy Time object')
-    else:
-        # Default reference epoch is mean JD
-        refepoch = Time(np.mean([f['jd'] for f in iminfo]),format='jd')
+            previous = objects.copy()
+            update_object(objects, measurements, indices, refepoch, fitpm=fitpm,
+                          minfitpm=minfitpm, mindeltat=mindeltat)
+            old = SkyCoord(previous['cenra'], previous['cendec'], unit='deg')
+            new = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
+            motion_change = np.hypot(objects['cenpmra'] - previous['cenpmra'],
+                                     objects['cenpmdec'] - previous['cenpmdec'])
+            stable = old.separation(new).arcsec + span * motion_change / 1000
+            scale = np.maximum(np.maximum(measurements['amp'], measurements['amp_error']), 1)
+            bad = np.abs(measurements['damp']) > flux_tolerance * scale
+            flux_unstable = np.zeros(len(objects), dtype=bool)
+            flux_unstable[measurements['objindex'][bad]] = True
+            objects['converged'] = ((stable < position_tolerance) & ~flux_unstable
+                                    & np.isfinite(objects['chisq']))
+            objects['niter'] = iteration
+            settled = np.all(objects['converged'] | ~np.isfinite(objects['chisq']))
+            if verbose:
+                print(f'Sweep {iteration}: {np.count_nonzero(objects["converged"])} '
+                      f'of {len(objects)} sources converged')
 
-    # Save object information
-    ldt = [('cenra',float),('cendec',float),('cenpmra',float),
-           ('cenpmdec',float),('chisq',float)]
-    last_obj = np.zeros(len(objtab),dtype=np.dtype(ldt))
-        
-    # Iterate until convergence has been reached
-    count = 0
-    flag = 0
-    #lastvalues = np.zeros(len(meastab),dtype=np.dtype([('flux',float),('dx',float),('dy',float)]))
-    while (flag==0):
-
-        print('----- Iteration {:d} -----'.format(count+1))
-
-        if count % 5 == 0:
-            print('Recomputing and subtracting the sky')
-
-        # On first iteration, only fit amplitude (not centroid)
-        if count==0:
-            recenter = False
-            print('NOT recentering')
-        else:
-            recenter = True
-            print('Recentering')
-
-        # Loop over the images:
-        for i in range(nimages):
-            wcs = iminfo[i]['wcs']
-            psf = iminfo[i]['psf']
-            residfile = iminfo[i]['residfile']
-            imtime = Time(iminfo[i]['jd'],format='jd')
-            
-            # Get the objects and measurements that overlap this image
-            contained = coo0.contained_by(iminfo[i]['wcs'])
-            objtab1 = objtab[contained]
-            msbeg = iminfo[i]['startmeas']
-            msend = msbeg + iminfo[i]['nmeas']
-            meastab1 = meastab[msbeg:msend]
-            meastab1['converged'] = objtab1['converged']
-            print('Image {:d}  {:d} stars'.format(i+1,iminfo[i]['nmeas']))
-
-            # Check that meastab1 and objtab1 are ordered correctly
-            if np.sum(meastab1['objid'] != objtab1['objid']) > 0:
-                raise Exception('Image object and measurement tables are out of order')
-            
-            # Calculate x/y position for each object in this image
-            # using the current best overall on-sky position
-            # and proper motion
-            # Need to convert celestial values to x/y position in
-            # the image using the WCS.            
-            measra,measdec,measx,measy = compute_image_coordinates(objtab1,wcs,imtime,refepoch)
-            meastab1['ra'] = measra
-            meastab1['dec'] = measdec
-            meastab1['x'] = measx
-            meastab1['y'] = measy
-            
-            # Initialize or load the residual image
-            if count==0:
-                im = CCDData.read(iminfo[i]['file'])
-                resid = im.copy()
-                resid.skysubtracted = False
-            else:
-                resid = dln.unpickle(residfile)
-                
-            # Subtract sky
-            if count % 5 == 0:
-                print('Subtracting the sky')
-                if count==0:
-                    resid.data -= resid.sky   # subtract the sky
-                    resid.skysubtracted = True
-                else:
-                    # Add "current" sky image back in
-                    resid.data += resid.sky
-                    # Force the sky to be recomputed
-                    if hasattr(resid,'_sky'):
-                        resid._sky = None
-                    resid.data -= resid.sky  # subtract new sky
-                    resid.skysubtracted = True                    
-
-            # only fit measurements that have not converged yet
-            
-            # Fit the fluxes while holding the positions fixed
-            imchisq0 = np.sum(resid.data**2/resid.error**2)/resid.size
-            out,resid = solve(psf,resid,meastab1,recenter=recenter,verbose=verbose)
-
-            imchisq = np.sum(resid.data**2/resid.error**2)/resid.size
-            iminfo[i]['imchisq'] = imchisq
-            srcchisq = np.sum(out['chisq']*out['npix'])/np.sum(out['npix'])
-            medschisq = np.median(out['chisq'])
-            iminfo[i]['srcchisq'] = srcchisq
-            print('image chisq',imchisq0,imchisq)
-            print('source chisq',srcchisq)
-            print('median source chisq',medschisq)
-
-            #if imchisq>imchisq0:
-            #    import pdb; pdb.set_trace()            
-            
-            # I THINK THIS IS SLOW BECAUSE IT IS DOING ONE STAR AT A TIME AND
-            # USING A LOOP IN PYTHON.  Try to jaxify it!
-            
-            # Convert dx/dy to dra/ddec
-            #  these will be used later to compute proper motions
-            coo2 = wcs.pixel_to_world(meastab1['x']+out['dx'],meastab1['y']+out['dy'])
-            dra = coo2.ra.deg - meastab1['ra']
-            ddec = coo2.dec.deg - meastab1['dec']
-            out['dra'] = dra    # in degrees of RA (not true angle)
-            out['ddec'] = ddec  # in degrees
-            
-            # Save the residual file
-            dln.pickle(residfile,resid)
-            
-            # SOMETHING IS WRONG, I THINK THE PSF MIGHT NOT BE GOOD
-
-            #from dlnpyutils import plotting as pl 
-            #import pdb; pdb.set_trace()
-            
-            # Stuff the information back in
-            meastab['damp'][msbeg:msend] = out['amp']-meastab['amp'][msbeg:msend]
-            meastab['amp'][msbeg:msend] = out['amp']
-            meastab['flux'][msbeg:msend] = out['amp']*psf.flux()
-            meastab['fluxerr'][msbeg:msend] = out['amp_error']*psf.flux()  
-            meastab['ra'][msbeg:msend] = out['ra']
-            meastab['dec'][msbeg:msend] = out['dec']
-            meastab['dx'][msbeg:msend] = out['dx']
-            meastab['dy'][msbeg:msend] = out['dy']
-            meastab['dra'][msbeg:msend] = out['dra']
-            meastab['ddec'][msbeg:msend] = out['ddec']
-            meastab['chisq'][msbeg:msend] = out['chisq']            
-            
-            # allframe operates on the residual map, with the best-fit model subtracted
-            
-            # allframe derives flux and centroid corrections for each object
-            # the flux corrections are applied immediately while the centroid
-            # corrections are saved.
-
-            # there are no groups in allframe
-            # the least-squares design matrix is completely diagonalized: the
-            # incremental brightness and position corrections are derived for
-            # each star separately!  this may add a few more iterations for the
-            # badly blended stars, but it does *not* affect the accuracy of the
-            # final results.
-
-            # Once a star has converged, it's best-fit model is subtracted from
-            # the residual map and its parameters are fixed.
-            
-            # when no further infinitesimal change to a star's parameters
-            # produces any reduction in the robust estimate of the mean-square
-            # brightness residual inside that star's fitting region, the
-            # maximum-likelihood solution has been achieved.
-            
-            # Calculate dx/dy residuals for each source
-            # convert from pixel to world offset using image wcs
-
-            # need to save the residual image and uncertainties
-            # that's all we need to solve the least-squares problem.
-
-            
-        # Calculate new coordinates and proper motions based on the x/y residuals
-        # the accumulated centroid corrections are projected through the individual
-        # frames' geometric transformations to the coordinate system of the master list
-        # and averaged.  These net corrections are applied to the stars' positions as
-        # retained in the master list.
-
-        # Can also make modest corrections to the input geometric transformation
-        # equations by evaluating and removing systematic trends in the centroid
-        # corrections derived for stars in each input image.
-
-        # Update the central coordinates and proper motions
-        print('Updating object coordinates and proper motions')
-        objtab1 = objtab.copy()
-        objtab = update_object(objtab,meastab,objindex,refepoch,fitpm=fitpm)
-
-        # ONLY FIT PROPER MOTION EVERY FEW ITERATIONS!!
-        
-        # Check for convergence
-        #   individual stars can converge
-        if count > 0:
-            objtab,meastab = check_convergence(objtab,meastab,objindex,last_obj,count+1,fitpm=fitpm)
-
-        nconverged = np.sum(objtab['converged'])
-        print('Nconverged = {:d}'.format(nconverged))
-
-        if (len(objtab)-nconverged)==0 or (count+1)>=maxiter:
-            flag = 1
-        
-        # Save object values to help check for convergence next time
-        last_obj['cenra'] = objtab['cenra']
-        last_obj['cendec'] = objtab['cendec']
-        last_obj['cenpmra'] = objtab['cenpmra']
-        last_obj['cenpmdec'] = objtab['cenpmdec']
-        last_obj['chisq'] = objtab['chisq']        
-
-        # Increment iteration counter
-        count += 1
-            
-        #import pdb; pdb.set_trace()
-
-    # Create magnitudes, corrected for exposure time
-    meastab = make_magnitudes(meastab,iminfo)
-        
-    # If there's filter information, then get average photometry
-    # in each band for the objects
-    objtab = average_photometry(objtab,meastab,objindex,iminfo)
-
-    dt = time.time()-t0
-    print('dt = {:.1f} sec'.format(dt))
-    
-    import pdb; pdb.set_trace()
-        
-    return objtab,meastab
+    valid = (measurements['npix'] > 0) & np.isfinite(measurements['chisq'])
+    ids = measurements['objindex'][valid]
+    count = np.bincount(ids, minlength=len(objects))
+    chisq = np.bincount(ids, weights=measurements['chisq'][valid], minlength=len(objects))
+    objects['chisq'][:] = np.nan
+    np.divide(chisq, count, out=objects['chisq'], where=count > 0)
+    measurements['converged'] = objects['converged'][measurements['objindex']] & valid
+    # Fluxes are derived once, at the final projected source positions.
+    for info in iminfo:
+        start = info['startmeas']
+        rows = measurements[start:start + info['nmeas']]
+        measured = rows['npix'] > 0
+        normalization = info['psf'].flux_scale(rows['x'][measured], rows['y'][measured])
+        rows['flux'][measured] = rows['amp'][measured] * normalization
+        rows['fluxerr'][measured] = rows['amp_error'][measured] * normalization
+    measurements = make_magnitudes(measurements, iminfo)
+    return average_photometry(objects, measurements, indices, iminfo), measurements

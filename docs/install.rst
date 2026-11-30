@@ -61,7 +61,7 @@ Building a release
 The Binary wheels GitHub Actions workflow builds and tests each wheel after
 installation, and also builds a source archive. Workflow runs on branches and
 pull requests produce downloadable artifacts. A published GitHub release with
-a tag matching the distribution version (for example, ``v1.2.0``) triggers the
+a tag matching the distribution version (for example, ``v1.3.0``) triggers the
 PyPI upload after all builds and tests succeed.
 
 For PyPI Trusted Publishing, configure the ``theprometheus`` project with

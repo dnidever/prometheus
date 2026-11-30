@@ -18,6 +18,7 @@ import astropy.units as u
 from scipy.optimize import curve_fit, least_squares, line_search, root_scalar
 from scipy.interpolate import interp1d
 from scipy.interpolate import RectBivariateSpline
+from scipy.ndimage import map_coordinates
 from scipy.special import gamma, gammaincinv, gammainc
 import copy
 import logging
@@ -88,40 +89,30 @@ def contourfwhm(im):
     fwhm = contourfwhm(im)
 
     """
-    from dlnpyutils import coords
-    from skimage import measure
+    image = np.asarray(im, dtype=float)
+    ny, nx = image.shape
+    cy, cx = ny // 2, nx // 2
+    peak = np.nanmax(image)
+    max_radius = min(cx, cy, nx - 1 - cx, ny - 1 - cy)
+    if not np.isfinite(peak) or peak <= 0 or max_radius == 0:
+        return 1.0
 
-    # get contour at half max and then get average radius
-    ny,nx = im.shape
-    xcen = nx//2
-    ycen = ny//2
-    xx,yy = np.meshgrid(np.arange(nx)-nx//2,np.arange(ny)-ny//2)
-    rr = np.sqrt(xx**2+yy**2)
-    
-    # Get half-flux radius
-    hfrad = hfluxrad(im)
-    # mask the image to only 2*half-flux radius
-    mask = (rr<2*hfrad)
-    
-    # Find contours at a constant value of 0.5
-    contours = measure.find_contours(im*mask, 0.5*np.max(im))
-    # If there are multiple contours, find the one that
-    #   encloses the center
-    if len(contours)>1:
-        for i in range(len(contours)):
-            x1 = contours[i][:,0]
-            y1 = contours[i][:,1]
-            inside = coords.isPointInPolygon(x1,y1,xcen,ycen)
-            if inside:
-                contours = contours[i]
-                break
-    else:
-        contours = contours[0]   # first level
-    xc = contours[:,0]
-    yc = contours[:,1]
-    r = np.sqrt((xc-nx//2)**2+(yc-ny//2)**2)
-    fwhm = np.mean(r)*2
-    return fwhm
+    angles = np.linspace(0, 2 * np.pi, 64, endpoint=False)
+    radii = np.linspace(0, max_radius, 4 * max_radius + 1)
+    # Ray crossings select the half-maximum contour around the central PSF.
+    x = cx + np.cos(angles)[:, None] * radii
+    y = cy + np.sin(angles)[:, None] * radii
+    profile = map_coordinates(image, [y, x], order=1, mode='nearest')
+    half = 0.5 * peak
+    crossings = (profile[:, :-1] > half) & (profile[:, 1:] <= half)
+    rows = np.flatnonzero(np.any(crossings, axis=1))
+    if not rows.size:
+        return float(2 * max_radius)
+    left = np.argmax(crossings[rows], axis=1)
+    lo, hi = profile[rows, left], profile[rows, left + 1]
+    radius = radii[left] + (radii[left + 1] - radii[left]) * (lo - half) / (lo - hi)
+    return float(2 * np.mean(radius))
+
 
 def imfwhm(im):
     """
@@ -2369,7 +2360,7 @@ def relcoord(x,y,shape):
     rely = (y-midpt[0])/shape[0]*2
     return relx,rely
     
-def empirical(x, y, pars, data, shape=None, deriv=False, korder=3):
+def empirical(x, y, pars, data, shape=None, deriv=False, korder=1):
     """
     Evaluate an empirical PSF.
 
@@ -3192,8 +3183,14 @@ class PSFBase:
         if not nosky:
             outcat['sky'] = bestpar[3]
             outcat['sky_error'] = perror[3]
-        outcat['flux'] = bestpar[0]*self.flux()
-        outcat['flux_error'] = perror[0]*self.flux()        
+        # A fitted shape is returned separately in the all-parameters mode.
+        fitted_psf = self
+        if allpars and self.haslookup and len(self.params):
+            fitted_psf = self.copy()
+            fitted_psf.params = bestpar[-len(self.params):]
+        normalization = fitted_psf.flux_scale(bestpar[1], bestpar[2])
+        outcat['flux'] = bestpar[0] * normalization
+        outcat['flux_error'] = perror[0] * normalization
         outcat['mag'] = -2.5*np.log10(np.maximum(outcat['flux'],1e-10))+25.0
         outcat['mag_error'] = (2.5/np.log(10))*outcat['flux_error']/outcat['flux']
         outcat['niter'] = count
@@ -3443,6 +3440,34 @@ class PSFBase:
             self._unitfootflux = np.sum(self()) # sum up footprint flux
         return self._unitfootflux 
             
+    def flux_scale(self, x, y):
+        """Convert fitted amplitudes to flux at the given model coordinates.
+
+        The analytic integral includes the extrapolated wings. Add the change
+        in the rendered footprint caused by the lookup, including clipping
+        of negative model pixels. A finite stamp on the detector grid accounts
+        for subpixel centering and spatial variation in the correction.
+        """
+        analytic_flux = self.flux()
+        if not self.haslookup:
+            return analytic_flux
+
+        x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+        scale = np.full(x.shape, analytic_flux, dtype=float)
+        radius = int(np.ceil(min(self.radius, self.lookup.radius)))
+        offsets = np.arange(-radius, radius + 2)
+        dx, dy = np.meshgrid(offsets, offsets)
+        for index in np.ndindex(x.shape):
+            xc, yc = x[index], y[index]
+            if not (np.isfinite(xc) and np.isfinite(yc)):
+                continue
+            px, py = dx + np.floor(xc), dy + np.floor(yc)
+            pars = [1.0, xc, yc]
+            with_lookup = self(px, py, pars=pars)
+            without_lookup = self(px, py, pars=pars, nolookup=True)
+            scale[index] += np.sum(with_lookup - without_lookup)
+        return scale.item() if scale.ndim == 0 else scale
+
     def fwhm(self):
         """ Return the FWHM of the model function. Must be defined by subclass"""
         pass
@@ -3809,6 +3834,10 @@ class PSFBase:
         npix = head.get('NPIX')
         if npix is not None: kwargs['npix'] = npix
         if psftype.lower()=='empirical':
+            if 'LKCPIX' in head:
+                nc, nf = head['LKCPIX'], head['LKFPIX']
+                return CoreLookup(data[0, :nc, :nc], data[1, :nf, :nf],
+                                  head['LKFULL'], head['LKOUTER'])
             yshape = head.get('YSHAPE')
             xshape = head.get('XSHAPE')
             if yshape is not None and xshape is not None:
@@ -3816,7 +3845,7 @@ class PSFBase:
             else:
                 imshape = None
             kwargs['imshape'] = imshape
-            kwargs['korder'] = head.get('KORDER')
+            kwargs['korder'] = head.get('KORDER', 3)
         newpsf = psfmodel(psftype,data,**kwargs)
         # Lookup table
         if head.get('HSLOOKUP') and len(hdulist)>1:
@@ -3829,8 +3858,13 @@ class PSFBase:
             else:
                 imshape = None
             lukwargs['imshape'] = imshape
-            lukwargs['korder'] = luhead.get('KORDER')
-            lookup = psfmodel('empirical',ludata,**lukwargs,lookup=True)
+            lukwargs['korder'] = luhead.get('KORDER', 3)
+            if 'LKCPIX' in luhead:
+                nc, nf = luhead['LKCPIX'], luhead['LKFPIX']
+                lookup = CoreLookup(ludata[0, :nc, :nc], ludata[1, :nf, :nf],
+                                    luhead['LKFULL'], luhead['LKOUTER'])
+            else:
+                lookup = psfmodel('empirical',ludata,**lukwargs,lookup=True)
             newpsf.lookup = lookup
         return newpsf
 
@@ -4442,7 +4476,7 @@ class PSFEmpirical(PSFBase):
     """ Empirical look-up table PSF, can vary spatially."""
 
     # Initalize the object
-    def __init__(self,mpars,imshape=None,korder=3,npix=51,binned=True,order=0,lookup=False):
+    def __init__(self,mpars,imshape=None,korder=1,npix=51,binned=True,order=0,lookup=False):
         if mpars is None:
             mpars = PSFGaussian(npix=npix)()  # initialize with Gaussian of 1
             if order==1:
@@ -4591,6 +4625,65 @@ class PSFEmpirical(PSFBase):
         hdulist[0].header['KORDER'] = self._korder        
         hdulist.writeto(filename,overwrite=overwrite)
         hdulist.close()
+
+
+def lookup_core_weight(radius, full_radius, outer_radius):
+    """Smoothly turn off the fine lookup across its outer annulus."""
+    t = np.clip((radius - full_radius) / (outer_radius - full_radius), 0., 1.)
+    return 1. - t*t*(3. - 2.*t)
+
+
+class CoreLookup(PSFEmpirical):
+    """One-pixel lookup with an additive, tapered half-pixel core."""
+
+    def __init__(self, coarse, fine, full_radius, outer_radius):
+        super().__init__(coarse, lookup=True, korder=1)
+        if not (0 < full_radius < outer_radius <= self.radius):
+            raise ValueError('Invalid fine lookup radii')
+        if (fine.shape[0] // 2) * .5 < outer_radius:
+            raise ValueError('Fine lookup grid does not cover the taper')
+        self.fine = PSFEmpirical(fine, lookup=True, korder=1)
+        self.full_radius = full_radius
+        self.outer_radius = outer_radius
+
+    def evaluate(self, x, y, pars=None, data=None, deriv=False, nderiv=None):
+        amp, xc, yc = pars
+
+        def unit_sample(cx, cy):
+            dx, dy = x - cx, y - cy
+            unit = (1., cx, cy)
+            value = super(CoreLookup, self).evaluate(x, y, unit)
+            fine = self.fine.evaluate(cx + 2.*dx, cy + 2.*dy, unit)
+            return value + lookup_core_weight(np.hypot(dx, dy), self.full_radius,
+                                              self.outer_radius) * fine
+
+        value = unit_sample(xc, yc)
+        if deriv:
+            step = .01
+            return amp * value, [value, amp*(unit_sample(xc + step, yc) - value)/step,
+                                 amp*(unit_sample(xc, yc + step) - value)/step]
+        return amp * value
+
+    def deriv(self, x, y, pars=None, data=None, nderiv=None):
+        return self.evaluate(x, y, pars, deriv=True)[1]
+
+    def tohdu(self):
+        nc, nf = self.npix, self.fine.npix
+        size = max(nc, nf)
+        grids = np.zeros((2, size, size))
+        grids[0, :nc, :nc] = self._data
+        grids[1, :nf, :nf] = self.fine._data
+        hdu = super().tohdu()
+        hdu.data = grids
+        hdu.header['LKCPIX'] = nc
+        hdu.header['LKFPIX'] = nf
+        hdu.header['LKFULL'] = self.full_radius
+        hdu.header['LKOUTER'] = self.outer_radius
+        return hdu
+
+    def write(self, filename, overwrite=True):
+        hdu = self.tohdu()
+        fits.PrimaryHDU(hdu.data, hdu.header).writeto(filename, overwrite=overwrite)
 
 
 # Read function

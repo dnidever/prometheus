@@ -25,6 +25,18 @@ except ImportError:
     sequential_fit = None
 
 
+try:
+    from ._models_cpp import sequential_bilinear_lookup
+except ImportError:
+    sequential_bilinear_lookup = False
+
+
+try:
+    from ._models_cpp import fine_core_lookup
+except ImportError:
+    fine_core_lookup = False
+
+
 @lru_cache(maxsize=1)
 def _psf_types():
     # Resolve the classes after models, allfit, and groupfit finish importing.
@@ -70,20 +82,51 @@ def sweep(fitter, order, fit_pixels, residual, weights, bounds):
         psf.radius, 4 if psf.binned is True else 1,
     )
 
+def native_psf(psf, allow_bilinear):
+    """Return a native model ID, integration sampling, and optional table arguments."""
+    psf_type = _psf_types().get(type(psf))
+    empirical = type(psf) is models.PSFEmpirical
+    if psf.verbose or (psf_type is None and not empirical):
+        return None
+    osamp = 4 if psf.binned is True else 1
+    if not empirical and not psf.haslookup:
+        return psf_type, osamp, ()
+    lookup = psf if empirical else psf.lookup
+    core = type(lookup) is models.CoreLookup
+    if core and not fine_core_lookup:
+        return None
+    if (not allow_bilinear or type(lookup) not in (models.PSFEmpirical, models.CoreLookup)
+            or lookup._korder != 1 or lookup.haslookup):
+        return None
+    data = lookup._data
+    if not (isinstance(data, np.ndarray) and data.ndim in (2, 3)
+            and all(size >= 3 and size % 2 for size in data.shape[:2])):
+        return None
+    shape = lookup._shape
+    if data.ndim == 3 and (data.shape[2] != 4 or shape is None
+                           or len(shape) != 2 or any(size <= 0 for size in shape)):
+        return None
+    lookup_args = (data, *(shape if data.ndim == 3 else (0, 0)), lookup.radius)
+    if core:
+        lookup_args += (lookup.fine._data, lookup.full_radius, lookup.outer_radius)
+    return 6 if empirical else psf_type, 1 if empirical else osamp, lookup_args
+
+
 def supports_sequential_fit(psf):
-    return (sequential_fit is not None and type(psf) in _psf_types()
-            and not psf.haslookup and not psf.verbose)
+    return sequential_fit is not None and native_psf(psf, sequential_bilinear_lookup) is not None
 
 
 def fit_sequential(fitter, order, bounds, maxiter, tolerance, reskyiter, nofreeze,
                    centroid_steps, sky_radii, reactivate, sky_tolerance):
-    """Build image pixel lists and fit an analytic PSF in one native call."""
+    """Build image pixel lists and fit the PSF in one native call."""
     psf = fitter.psf
     image = fitter.image
     mask = np.empty(0, dtype=bool) if image.mask is None else image.mask
+    psf_type, osamp, lookup_args = native_psf(psf, sequential_bilinear_lookup)
     return sequential_fit(
         image.data, mask, image.error, order, fitter.pars, fitter.freepars,
-        *bounds, _psf_types()[type(psf)], psf.params, psf.radius, psf.npix // 2,
-        fitter.fitradius, 4 if psf.binned is True else 1, maxiter, tolerance,
+        *bounds, psf_type, psf.params, psf.radius, psf.npix // 2,
+        fitter.fitradius, osamp, maxiter, tolerance,
         reskyiter, nofreeze, centroid_steps, *sky_radii, reactivate, sky_tolerance or 0.0,
+        *lookup_args,
     )
