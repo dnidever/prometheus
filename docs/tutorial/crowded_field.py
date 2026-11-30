@@ -24,7 +24,6 @@ def fit_pair(image, psf, split):
     # [fit]
     seeds = split["id", "x", "y"].copy()
     seeds["amp"] = split["flux"] / psf.flux()
-    seeds["group_id"] = 1
     options = dict(fitradius=5, maxiter=40, minpercdiff=0.001,
                    reskyiter=41, skyfit=False)
     simultaneous, simultaneous_model, _ = groupfit.fit(

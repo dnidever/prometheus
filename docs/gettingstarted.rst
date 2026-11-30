@@ -7,7 +7,22 @@ Getting Started
 How it works
 ============
 
-|Prometheus| uses stars to derive an analytical point spread function (PSF) for an image.  It uses that PSF to fit stellar amplitudes and positions, solving for overlapping stars simultaneously within each group.
+Prometheus finds bright stars, estimates the point spread function (PSF),
+and uses that PSF to detect sources again. The default fitter updates
+each star's amplitude and position on a shared residual image. It also
+estimates per-star sky corrections and pauses sky updates as they settle.
+
+Try the pipeline on a bundled NIRCam image.
+
+.. code-block:: python
+
+    from prometheus import load_example, run
+
+    image = load_example("nircam")
+    catalog, model, sky, psf = run(image, npsfpix=15)
+
+See :doc:`example-images` for the full DECam chip and both images' provenance.
+See :doc:`python-pipeline` for the pipeline options.
 
 
 The CCDData Object
@@ -160,7 +175,7 @@ Fit all stars in an image:
     # initcat must be a catalog with at least "x" and "y" columns
     from prometheus import allfit
 
-    out, model, sky = allfit.fit(psf, image, initcat)
+    out, model, sky = allfit.fit(psf, image, initcat, method="sequential")
 
 
 The Important Modules

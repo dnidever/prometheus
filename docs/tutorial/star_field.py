@@ -92,11 +92,11 @@ def save_measurements(image, sky, shapes, phot, out):
     plt.close(fig)
 
 
-def save_fit(image, model, psf, out):
+def save_fit(image, model, sky, psf, out):
     fig, axes = plt.subplots(1, 3, figsize=(11, 3.6), layout="constrained")
     show_field(axes[0], psf(), "Fitted PSF", cmap="magma")
     show_field(axes[1], model.data, "Stellar model", cmap="gray", vmin=-2, vmax=45)
-    residual = np.ma.array(image.data - image.sky - model.data, mask=image.mask)
+    residual = np.ma.array(image.data - sky.data - model.data, mask=image.mask)
     artist = show_field(axes[2], residual, "Fit residual", cmap="RdBu_r", vmin=-4, vmax=4)
     fig.colorbar(artist, ax=axes[2], label="Counts / pixel", shrink=0.8)
     fig.savefig(out / "psf-fit.png", dpi=150)
@@ -111,10 +111,10 @@ def main():
     image = synth.tutorial_star_field()
     sky, objects, segments = extract(image)
     shapes, phot = measure(image, objects, segments)
-    catalog, model, _, psf = fit(image.copy())
+    catalog, model, fit_sky, psf = fit(image.copy())
     save_extraction(image, sky, objects, out)
     save_measurements(image, sky, shapes, phot, out)
-    save_fit(image, model, psf, out)
+    save_fit(image, model, fit_sky, psf, out)
     print(f"{len(objects)} detections, {len(catalog)} fitted sources")
     print(f"Fitted PSF FWHM = {psf.fwhm():.2f} pixels")
 

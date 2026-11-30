@@ -5,8 +5,8 @@ Create the tutorial star field with :func:`prometheus.synth.tutorial_star_field`
 It returns a ``CCDData`` image with a sloping sky, stars of different brightness,
 per-pixel errors, and a bad-pixel mask.
 
-``tutorial_star_field()`` is available in the development build.
-See :ref:`install-from-source` for that build.
+For real data, use ``load_example("nircam")`` or ``load_example("decam")``
+from :doc:`../example-images`.
 
 .. code-block:: python
 

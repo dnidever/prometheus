@@ -13,9 +13,6 @@ The stars are 5.3 pixels apart, about 1.7 times the Gaussian PSF FWHM.
 The input and fitting PSFs are identical, and the sky and noise scale are
 known. This isolates the effect of the source count and fitting method.
 
-``tutorial_close_pair()`` is available in the development build.
-See :ref:`install-from-source` for that build.
-
 .. code-block:: python
 
     from prometheus import allfit, detection, groupfit, synth
@@ -46,9 +43,10 @@ Fit with two solvers
 --------------------
 
 Use the same starting positions, amplitudes, PSF, and fit radius for both
-methods. Setting ``group_id`` keeps the pair together in ``allfit``.
-The example fixes the additional local sky offset with ``skyfit=False``
-and sets a long interval between background updates.
+methods. The simultaneous solver receives the pair as one group. The
+sequential solver fits all supplied stars through one residual image.
+This example disables local sky offsets with ``skyfit=False`` and sets
+``reskyiter`` beyond the iteration limit to hold the initial sky fixed.
 
 .. literalinclude:: crowded_field.py
    :language: python
@@ -57,7 +55,8 @@ and sets a long interval between background updates.
    :dedent: 4
 
 :func:`~prometheus.groupfit.fit` solves for both stars simultaneously.
-:func:`~prometheus.allfit.fit` with ``method="sequential"`` uses one shared residual for the entire catalog and updates it after each star and revisits both stars on subsequent sweeps. It solves
+:func:`~prometheus.allfit.fit` with ``method="sequential"`` uses one shared residual for the entire catalog. It updates that residual
+after each star and revisits active stars on subsequent sweeps. It solves
 amplitude directly by weighted least squares at each trial centroid. Trial
 centroid steps are limited to one pixel per axis and accepted when they improve
 the local weighted fit. Set ``centroid_steps`` to allow multiple corrections
@@ -83,9 +82,7 @@ amplitude uncertainty, and each fitted coordinate would move by at most
 check whether changes from the sky or neighbors would move their fit past
 these limits and resume fitting if needed. Model subtraction uses the full
 PSF footprint. Set ``nofreeze=True`` to keep revisiting every star. The ``niter`` column records the last sweep that visited
-each star. In
-both cases the source list comes from detection. A one-source fit can
-leave another peak in the residual.
+each star. A one-source fit can leave another peak in the residual.
 
 With ``skyfit=True``, each star gets a separate sky correction from the
 median of unmasked residual pixels in an annulus centered on its input
@@ -101,7 +98,7 @@ Sequential fits use ``sky_tolerance=0.1`` by default to pause sky refreshes
 once both the spatial map and the local offsets stabilize. Two consecutive
 refreshes must pass. The check compares sky maps by region and uses a
 conservative bound on the change in each star's fitted parameters from
-its sky pixels. The threshold is in units of the noise or formal parameter
+its fitting pixels. The threshold is in units of the noise or formal parameter
 uncertainty. A substantial cumulative stellar model change can restart sky
 estimation. Set ``sky_tolerance=None`` to use the fixed refresh cadence.
 
@@ -113,7 +110,7 @@ estimation. Set ``sky_tolerance=None`` to use the fixed refresh cadence.
    same residual scale for a one-source fit and both two-source fits.
 
 The injected flux is the input amplitude multiplied by the unit-amplitude
-flux, ``psf.flux()``. The table shows results from Prometheus 1.1.0 with the
+flux, ``psf.flux()``. The table shows results from Prometheus 1.2.0 with the
 stars listed from left to right.
 
 .. list-table::
@@ -129,8 +126,8 @@ stars listed from left to right.
      - 930.7
      - 499.2
    * - Sequential
-     - 808.0
-     - 634.9
+     - 809.3
+     - 636.2
 
 In this run, the simultaneous fit assigned too much flux to the left star
 and too little to the right. That shows up as a negative residual on the

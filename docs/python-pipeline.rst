@@ -7,15 +7,29 @@ estimates the PSF, and fits the sources. Pass a FITS filename or a
 
 .. code-block:: python
 
-    from prometheus.prometheus import run
+    from prometheus import load_example, run
 
-    catalog, model, sky, psf = run("image.fits", psfname="gaussian", verbose=True)
+    image = load_example("nircam")  # Or pass the filename of a calibrated FITS image.
+    catalog, model, sky, psf = run(image, npsfpix=15, verbose=True)
 
 The four outputs are the fitted source catalog, the stellar model image,
 the fitted sky map, and the fitted PSF. The pipeline fits the catalog
 sequentially with one shared residual by default. Use ``fitmethod="group"``
 for grouped fitting, or ``--fitmethod group`` on the command line. The pipeline
 offers Gaussian, Moffat, Penny, and Gausspow analytic models.
+
+With the native detector, the first pass finds candidate PSF stars at a
+threshold of at least 3 sigma. The pipeline then detects sources again on
+the original image with the fitted PSF as its filter. The second pass uses
+``ndetsigma`` (default 1.5). Both passes apply the aperture S/N cut
+``snrthresh`` (default 5). Set ``psf_detection="gaussian"`` to use a
+circular filter with the measured FWHM, or ``psf_detection=None`` for a
+single pass. Set ``det_filtered_noise=True`` to calibrate thresholds using
+the scatter after filtering.
+
+The sequential fitter keeps per-star sky corrections in the catalog's
+``sky`` column. The returned sky image is the spatial sky map. See
+:doc:`tutorial/crowded` for the local sky and convergence controls.
 
 Enable deblending and robust PSF estimation with the following options.
 

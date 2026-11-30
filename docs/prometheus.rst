@@ -36,6 +36,12 @@ prometheus.detection module
    :undoc-members:
    :show-inheritance:
 
+prometheus.examples module
+--------------------------
+
+.. automodule:: prometheus.examples
+   :members:
+
 prometheus.getpsf module
 ------------------------
 

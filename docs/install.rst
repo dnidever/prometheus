@@ -16,6 +16,9 @@ the compiled C++ extension. The release matrix covers CPython 3.9 through 3.14 o
 Linux (x86-64 and AArch64), macOS (Intel and Apple Silicon), and 64-bit
 Windows (x86-64). Other platforms may need to build from source.
 
+The default installation requires NumPy, SciPy, and Astropy. It includes
+both :doc:`example-images` for offline use.
+
 The native sky estimator, detector, and aperture photometry are the defaults.
 For the optional SEP backend, install the extra:
 
@@ -31,7 +34,6 @@ The native pipeline runs independently of Photutils. Install the
 
     python -m pip install "theprometheus[photutils]"
 
-The default installation requires NumPy, SciPy, and Astropy.
 Install the ``plot`` extra for package plotting helpers. The ``legacy`` extra
 provides the libraries used by multi-exposure forced photometry, PSF-neighbor
 subtraction, empirical PSF contour measurements, and the local-maximum finder.
@@ -59,7 +61,7 @@ Building a release
 The Binary wheels GitHub Actions workflow builds and tests each wheel after
 installation, and also builds a source archive. Workflow runs on branches and
 pull requests produce downloadable artifacts. A published GitHub release with
-a tag matching the distribution version (for example, ``v1.1.0``) triggers the
+a tag matching the distribution version (for example, ``v1.2.0``) triggers the
 PyPI upload after all builds and tests succeed.
 
 For PyPI Trusted Publishing, configure the ``theprometheus`` project with

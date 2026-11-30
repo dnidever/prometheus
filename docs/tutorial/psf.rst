@@ -18,12 +18,13 @@ aligned median stack and refines it using the original stellar pixels.
     )
     print(catalog["x", "y", "psfflux", "psfflux_error"][:5])
     print(f"PSF FWHM: {psf.fwhm():.2f} pixels")
-    residual = image.data - image.sky - model.data
+    residual = image.data - sky.data - model.data
 
 ``npsfpix`` sets the PSF footprint. The model contains the fitted stellar
-signal. For a full-frame residual, subtract the continuous background in
-``image.sky``. The returned ``sky`` contains local background estimates on the
-fitting cutouts. The tutorial figure masks bad pixels in the residual display.
+signal. In the default sequential mode, subtract the returned spatial
+``sky`` map to inspect the full-frame residual. The catalog's ``sky``
+column also includes each star's local correction. The tutorial figure
+masks bad pixels in the residual display.
 
 .. figure:: ../_static/tutorial/psf-fit.png
    :width: 100%

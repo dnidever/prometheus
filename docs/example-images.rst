@@ -12,6 +12,14 @@ directly from Python without a separate download.
    catalog, model, sky, psf = run(image, npsfpix=15)
 
    decam_image = load_example("decam")
+   decam_catalog, decam_model, decam_sky, decam_psf = run(decam_image, npsfpix=15)
+
+.. figure:: _static/tutorial/real-example-images.png
+   :width: 100%
+   :alt: The bundled NIRCam cutout and DECam chip, displayed with independent intensity stretches.
+
+   The bundled NIRCam F277W cutout and DECam r-band chip. Each panel uses
+   its own intensity stretch.
 
 The loader returns a :class:`~prometheus.ccddata.CCDData` with a science image,
 per-pixel uncertainties, a mask, and celestial WCS. Coordinates are relative
@@ -33,7 +41,7 @@ available through the Mikulski Archive for Space Telescopes at STScI.
 See the `MAST mission acknowledgments <https://archive.stsci.edu/publishing/mission-acknowledgements>`_.
 
 Blanco/DECam r band
-------------------
+-------------------
 
 The DECam example is the full S30 chip, 4094 rows by 2046 columns, from exposure
 187539 (``00187539_02.fits``), CTIO program 2013A-0411. It retains the science
