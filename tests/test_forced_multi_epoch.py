@@ -135,3 +135,81 @@ def test_forced_recovers_motion_in_dithered_exposures(tmp_path, monkeypatch, tab
     assert not np.any(short['pm_fitted'])
     np.testing.assert_array_equal(short['cenpmra'], 0)
     np.testing.assert_array_equal(short['cenpmdec'], 0)
+
+
+def test_forced_residual_storage_budget(tmp_path):
+    files, master, refepoch, *_ = make_mock_exposures(tmp_path)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    common = dict(mastertab=master, refepoch=refepoch, verbose=False,
+                  scratch_dir=scratch, maxiter=2)
+    reference, reference_meas = forced.forced(files, **common)
+    assert reference.meta["residual_ram_exposures"] == 5
+    assert reference.meta["residual_disk_exposures"] == 0
+    exposure_bytes = reference.meta["residual_ram_bytes"] // len(files)
+    for cached in (0, 2):
+        budget = cached * exposure_bytes / 1024**2
+        sources, meas = forced.forced(files, ram_budget_mib=budget, **common)
+        assert sources.meta["residual_ram_exposures"] == cached
+        assert sources.meta["residual_disk_exposures"] == len(files) - cached
+        assert sources.meta["residual_ram_bytes"] == cached * exposure_bytes
+        assert sources.meta["residual_disk_bytes"] == (len(files) - cached) * exposure_bytes
+        assert not any(scratch.iterdir())
+        for column in ("cenra", "cendec", "cenpmra", "cenpmdec"):
+            np.testing.assert_array_equal(sources[column], reference[column])
+        for column in ("x", "y", "flux", "fluxerr"):
+            np.testing.assert_array_equal(meas[column], reference_meas[column])
+
+
+@pytest.mark.parametrize("mode", ["affine", "polynomial"])
+def test_forced_wcs_approximation(mode, tmp_path):
+    from prometheus._forced_wcs import project_forced_coordinates
+
+    if project_forced_coordinates is None:
+        pytest.skip("Native WCS evaluation is unavailable")
+    files, master, refepoch, *_ = make_mock_exposures(tmp_path)
+    common = dict(mastertab=master, refepoch=refepoch, maxiter=8, verbose=False)
+    exact, exact_meas = forced.forced(files, **common)
+    result, meas = forced.forced(files, projection_mode=mode, **common)
+    assert result.meta["projection_exposures"] == len(files)
+    expected = SkyCoord(exact['cenra'], exact['cendec'], unit='deg')
+    fitted = SkyCoord(result['cenra'], result['cendec'], unit='deg')
+    assert np.max(expected.separation(fitted).mas) < 0.1
+    for column in ("cenpmra", "cenpmdec"):
+        np.testing.assert_allclose(result[column], exact[column], atol=0.1)
+    np.testing.assert_allclose(meas["flux"], exact_meas["flux"], rtol=0.001)
+    for i, file in enumerate(files):
+        rows = meas[meas['imindex'] == i]
+        sky = SkyCoord(rows["ra"], rows["dec"], unit="deg")
+        x, y = WCS(fits.getheader(file)).world_to_pixel(sky)
+        np.testing.assert_allclose(rows["x"], x, atol=1e-8)
+        np.testing.assert_allclose(rows["y"], y, atol=1e-8)
+
+
+def test_centroid_weighting_uses_visit_precision_for_proper_motion():
+    epoch = Time('2022-01-01')
+    years = np.array([-2., -1., 0., 1., 2.])
+    motion = np.array([12., -9.])
+    center = SkyCoord(359.9999, 32., unit='deg')
+    offsets = years[:, None] * motion + [30., -20.]
+    offsets[-1] += [100., -60.]
+    visits = center.spherical_offsets_by(offsets[:, 0] * u.mas, offsets[:, 1] * u.mas)
+    measurements = Table(dict(
+        npix=np.full(5, 15), amp=np.full(5, 100.), amp_error=np.ones(5),
+        ra=visits.ra.deg, dec=visits.dec.deg, dra=np.zeros(5), ddec=np.zeros(5),
+        objindex=np.zeros(5, dtype=int), jd=epoch.jd + 365.25 * years,
+        chisq=np.ones(5), cov_east_east=[1, 1, 1, 1, 10000],
+        cov_east_north=[.5, .5, .5, .5, 5000], cov_north_north=[2, 2, 2, 2, 20000],
+    ))
+    objects = Table(dict(cenra=[center.ra.deg], cendec=[center.dec.deg],
+                         cenpmra=[0.], cenpmdec=[0.], pm_fitted=[False], chisq=[0.]))
+    for weighting in ('centroid', 'snr'):
+        trial = objects.copy()
+        forced.update_object(trial, measurements, [np.arange(5)], epoch,
+                             fitpm=True, weighting=weighting)
+        recovered = np.array([trial['cenpmra'][0], trial['cenpmdec'][0]])
+        assert trial['pm_fitted'][0]
+        if weighting == 'centroid':
+            np.testing.assert_allclose(recovered, motion, atol=0.02)
+        else:
+            np.testing.assert_allclose(recovered, motion + [20., -12.], atol=0.02)

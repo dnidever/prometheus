@@ -31,6 +31,8 @@ def test_forced_native_matches_python(monkeypatch, dtype, binned, recenter, fine
         "converged": [False, False, True, False],
         "amp_error": np.full(4, -1.), "dx": np.full(4, 2.),
         "dy": np.full(4, 3.), "chisq": np.full(4, -2.), "npix": np.full(4, -3),
+        "cov_xx": np.full(4, np.nan), "cov_xy": np.full(4, np.nan),
+        "cov_yy": np.full(4, np.nan),
     })
     for star, truth in zip(cat, [85., 60., 22., 49.]):
         data += psf(x, y, [truth, star["x"] + 0.17 * recenter, star["y"] - 0.13 * recenter])
@@ -59,6 +61,9 @@ def test_forced_native_matches_python(monkeypatch, dtype, binned, recenter, fine
         assert actual[column][2] == cat[column][2]
     np.testing.assert_allclose(updated.data, reference_image.data, atol=tol)
     if recenter:
+        for column in ("cov_xx", "cov_xy", "cov_yy"):
+            np.testing.assert_allclose(actual[column], expected[column], rtol=tol, atol=tol)
+        assert np.all(actual["cov_xx"][~cat["converged"]] > 0)
         assert np.any(np.abs(actual["dx"][~cat["converged"]]) > 0.05)
         np.testing.assert_array_equal(actual["x"], cat["x"])
         np.testing.assert_array_equal(actual["y"], cat["y"])

@@ -25,3 +25,17 @@ Use the same seed to compare the standard lookup with the fine core.
 
 See :doc:`tutorial/psf` for the lookup options and :doc:`forced-photometry`
 for multi-exposure fitting.
+
+Multi-exposure validation
+-------------------------
+
+.. code-block:: bash
+
+    python validation/forced.py --output forced-report.json
+
+This simulation uses ten rotated and dithered exposures and 225 stars with
+independent fluxes and linear proper motions. The report records flux and
+astrometric recovery, convergence, and scratch cleanup. Increase image
+dimensions with ``--size`` or select the parent for temporary images and
+residual files with ``--scratch-dir``. Use ``--ram-budget-mib 0`` to
+exercise the memory-mapped path for every exposure.

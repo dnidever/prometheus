@@ -1,5 +1,5 @@
 import os
-import pickle
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import numpy as np
@@ -12,6 +12,7 @@ from scipy import optimize
 import astropy.units as u
 from . import models, groupfit_cpp, leastsquares as lsq, utils
 from .ccddata import CCDData
+from ._forced_wcs import build_projection
 
 try:
     from ._models_cpp import forced_amplitudes_f32, forced_amplitudes_f64
@@ -27,6 +28,15 @@ try:
     from ._models_cpp import forced_bilinear_lookup
 except ImportError:
     forced_bilinear_lookup = False
+
+_PIXEL_COVARIANCE = ('cov_xx', 'cov_xy', 'cov_yy')
+_SKY_COVARIANCE = ('cov_east_east', 'cov_east_north', 'cov_north_north')
+
+
+def _covariance_matrix(packed):
+    xx, xy, yy = np.asarray(packed).T
+    return np.stack((xx, xy, xy, yy), axis=-1).reshape(-1, 2, 2)
+
 
 # ALLFRAME-like forced photometry
 
@@ -218,9 +228,12 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
           ('amp_error',float),('flux',float),('fluxerr',float),('damp',float),('dx',float),
           ('dxerr',float),('dy',float),('dyerr',float),('dra',float),
           ('ddec',float),('sky',float),('chisq',float),('npix',int),('converged',bool)]
+    dt.extend((name, float) for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE))
     nmeas = np.sum([f['nmeas'] for f in iminfo])
     #nmeas = np.sum(iminfo['nmeas'])
     meastab = Table(np.zeros(nmeas,dtype=np.dtype(dt)))
+    for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE, "dxerr", "dyerr"):
+        meastab[name][:] = np.nan
     meascount = 0
     for i in range(nimages):
         contained = coo0.contained_by(iminfo[i]['wcs'])
@@ -247,7 +260,7 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
 
 
 def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
-             recenter=True,absolute=False,verbose=False):
+             recenter=True,absolute=False,verbose=False, *, centroid_covariance=False):
     """
     Fit the flux and offsets in coordinates for one source.
     
@@ -322,8 +335,11 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     # Get subimage of pixels to fit
     # xc/yc might be offset
     flux = im.data[bbox.slices]
-    err = im.error[bbox.slices]
-    wt = 1.0/np.maximum(err,1)**2  # weights
+    weights = getattr(im, "_forced_weights", None)
+    if weights is None:
+        wt = 1.0 / np.maximum(im.error[bbox.slices], 1)**2
+    else:
+        wt = weights[bbox.slices]
     skyim = im.sky[bbox.slices]
 
     table_psf = psf if isinstance(psf, models.PSFEmpirical) else psf.lookup
@@ -429,7 +445,18 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     #if recenter:
     #    import pdb; pdb.set_trace()
     
-    return newamp,newamp_error,deltax,deltay,chisq,npix
+    result = newamp,newamp_error,deltax,deltay,chisq,npix
+    if centroid_covariance:
+        pixel_covariance = np.full(3, np.nan)
+        if recenter:
+            normal = jac.T @ (wt.ravel()[:, None] * jac)
+            try:
+                inverse = np.linalg.inv(normal)
+                pixel_covariance[:] = inverse[1, 1], inverse[1, 2], inverse[2, 2]
+            except np.linalg.LinAlgError:
+                pass
+        return (*result, pixel_covariance)
+    return result
 
 
 def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
@@ -441,9 +468,11 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
     else:
         return None
     native = groupfit_cpp.native_psf(psf, forced_bilinear_lookup)
+    weights = getattr(resid, '_forced_weights', None)
     if (kernel is None or native is None
             or (old_positions is not None and not forced_bilinear_lookup)
-            or not data.flags.writeable or getattr(resid, '_error', None) is None
+            or not data.flags.writeable
+            or (weights is None and getattr(resid, '_error', None) is None)
             or getattr(resid, '_sky', None) is None):
         return None
     if not {'amp', 'x', 'y', 'sky', 'converged', 'dx', 'dy', 'amp_error',
@@ -458,7 +487,8 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
     out = meastab.copy()
     if not stars.size:
         return out, resid
-    weights = 1.0 / np.maximum(resid.error, 1)**2
+    if weights is None:
+        weights = 1.0 / np.maximum(resid.error, 1)**2
     psf_type, osamp, lookup_args = native
     if old_positions is not None or len(lookup_args) > 4:
         coarse = lookup_args[:4] or (np.empty(0), 0, 0, 0.0)
@@ -476,6 +506,9 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
         out[name][stars] = results[:, index]
     out['dx'][stars] = results[:, 4] if recenter else 0.0
     out['dy'][stars] = results[:, 5] if recenter else 0.0
+    if recenter and set(_PIXEL_COVARIANCE).issubset(out.colnames):
+        for j, name in enumerate(_PIXEL_COVARIANCE):
+            out[name][stars] = results[:, 6 + j] if results.shape[1] >= 9 else np.nan
     data[:] = updated
     psf.niter += (3 if recenter else 2) * len(stars)
     return out, resid
@@ -537,7 +570,13 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
                 _ = psf.add(resid.data,star,nocopy=True)
 
             # Solve single flux
-            newamp,newamp_error,dx,dy,chisq,npix = solveone(psf,resid,star,fitradius=fitradius,recenter=recenter)
+            covariance = recenter and set(_PIXEL_COVARIANCE).issubset(out.colnames)
+            result = solveone(psf, resid, star, fitradius=fitradius, recenter=recenter,
+                              centroid_covariance=covariance)
+            newamp, newamp_error, dx, dy, chisq, npix = result[:6]
+            if covariance:
+                for name, value in zip(_PIXEL_COVARIANCE, result[6]):
+                    out[name][i] = value
             
             # Save the results
             out['amp'][i] = newamp
@@ -558,44 +597,111 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     return out,resid
 
 
+def _valid_covariance(covariance):
+    xx, xy, yy = covariance[:, 0, 0], covariance[:, 0, 1], covariance[:, 1, 1]
+    return (np.isfinite(covariance).all(axis=(1, 2)) & (xx > 0) & (yy > 0)
+            & (xx * yy > xy**2))
+
+
+def _sky_centroid_covariance(wcs, projection, x, y, dec, covariance):
+    """Propagate pixel covariance to east and north on the sky in mas²."""
+    sky = np.full_like(covariance, np.nan)
+    valid = _valid_covariance(covariance)
+    if not valid.any():
+        return sky
+
+    def world(px, py):
+        if projection is not None and valid.all():
+            return projection.to_world(np.column_stack((px, py))).T
+        result = wcs.pixel_to_world(px, py)
+        return result.ra.deg, result.dec.deg
+
+    x, y, dec = x[valid], y[valid], dec[valid]
+    step = 0.01
+    axes = []
+    for dx, dy in ((step, 0), (0, step)):
+        ra1, dec1 = world(x + dx, y + dy)
+        ra0, dec0 = world(x - dx, y - dy)
+        east = ((ra1 - ra0 + 180) % 360 - 180) * np.cos(np.deg2rad(dec))
+        axes.append(np.column_stack((east, dec1 - dec0)) * (3_600_000 / (2 * step)))
+    jacobian = np.stack(axes, axis=-1)
+    sky[valid] = jacobian @ covariance[valid] @ jacobian.swapaxes(-1, -2)
+    return sky
+
+
 def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
-                  minfitpm=3, mindeltat=365.25):
+                  minfitpm=3, mindeltat=365.25, weighting="centroid"):
     """Combine image centroid corrections in the reference sky tangent plane."""
+    snr_valid = np.isfinite(meastab['amp_error']) & (meastab['amp_error'] > 0)
+    has_covariance = np.zeros(len(meastab), dtype=bool)
+    if weighting == 'centroid' and set(_SKY_COVARIANCE).issubset(meastab.colnames):
+        cov = _covariance_matrix(np.column_stack([meastab[name] for name in _SKY_COVARIANCE]))
+        has_covariance = _valid_covariance(cov)
+    valid = ((meastab['npix'] > 0) & (meastab['amp'] > 0)
+             & np.isfinite(meastab['dra']) & np.isfinite(meastab['ddec'])
+             & (snr_valid | has_covariance))
+    if not np.any(valid):
+        return objtab
+
+    origins = SkyCoord(objtab['cenra'], objtab['cendec'], unit='deg')
+    owners = np.asarray(meastab['objindex'][valid])
+    revised = SkyCoord(meastab['ra'][valid] + meastab['dra'][valid],
+                       meastab['dec'][valid] + meastab['ddec'][valid], unit='deg')
+    east, north = origins[owners].spherical_offsets_to(revised)
+    offsets = np.zeros((len(meastab), 2))
+    offsets[valid] = np.column_stack((east.mas, north.mas))
+    dates = np.asarray(meastab['jd'])
+    years = (dates - refepoch.jd) / 365.25
+    # Flux S/N approximates centroid precision for similar PSFs.
+    weight = np.zeros(len(meastab))
+    use_snr = valid & snr_valid
+    weight[use_snr] = np.clip(meastab['amp'][use_snr] / meastab['amp_error'][use_snr], 1.0, 1e4)**2
+    chisq = np.asarray(meastab['chisq'])
+    positions = np.zeros((len(objtab), 2))
+    updated = np.zeros(len(objtab), dtype=bool)
     for i, indices in enumerate(objindex):
-        meas = meastab[indices]
-        valid = ((meas['npix'] > 0) & (meas['amp'] > 0)
-                 & np.isfinite(meas['dra']) & np.isfinite(meas['ddec'])
-                 & np.isfinite(meas['amp_error']) & (meas['amp_error'] > 0))
-        meas = meas[valid]
-        if not len(meas):
+        indices = np.asarray(indices, dtype=int)
+        indices = indices[valid[indices]]
+        if not indices.size:
             continue
 
-        objtab['chisq'][i] = np.mean(meas['chisq'])
-        years = (meas['jd'] - refepoch.jd) / 365.25
-        origin = SkyCoord(objtab['cenra'][i], objtab['cendec'][i], unit='deg')
-        revised = SkyCoord(meas['ra'] + meas['dra'], meas['dec'] + meas['ddec'],
-                           unit='deg')
-        east, north = origin.spherical_offsets_to(revised)
-        offsets = np.column_stack((east.mas, north.mas))
-        # Flux S/N approximates centroid precision for similar PSFs.
-        weight = np.clip(meas['amp'] / meas['amp_error'], 1.0, 1e4)**2
-        use_motion = (fitpm and len(np.unique(meas['jd'])) >= minfitpm
-                      and np.ptp(meas['jd']) >= mindeltat)
-        if use_motion:
-            design = np.column_stack((np.ones(len(years)), years))
-            scale = np.sqrt(weight)
+        objtab['chisq'][i] = np.mean(chisq[indices])
+        measured = indices[has_covariance[indices]]
+        centroid_weighted = measured.size > 0
+        if centroid_weighted:
+            indices = measured
+        times = dates[indices]
+        use_motion = (fitpm and len(np.unique(times)) >= minfitpm
+                      and np.ptp(times) >= mindeltat)
+        if centroid_weighted:
+            # Whiten both coordinates together, retaining the east–north covariance.
+            basis = np.broadcast_to(np.eye(2), (len(indices), 2, 2))
+            if use_motion:
+                basis = np.concatenate((basis, years[indices, None, None] * basis), axis=2)
+            chol = np.linalg.cholesky(cov[indices])
+            design = np.linalg.solve(chol, basis).reshape(-1, basis.shape[-1])
+            target = np.linalg.solve(chol, offsets[indices, :, None]).ravel()
+            fit = np.linalg.lstsq(design, target, rcond=None)[0]
+            position = fit[:2]
+            motion = fit[2:] if use_motion else (0.0, 0.0)
+        elif use_motion:
+            design = np.column_stack((np.ones(indices.size), years[indices]))
+            scale = np.sqrt(weight[indices])
             position, motion = np.linalg.lstsq(
-                design * scale[:, None], offsets * scale[:, None], rcond=None
+                design * scale[:, None], offsets[indices] * scale[:, None], rcond=None
             )[0]
         else:
-            position = np.average(offsets, weights=weight, axis=0)
+            position = np.average(offsets[indices], weights=weight[indices], axis=0)
             motion = (0.0, 0.0)
 
-        center = origin.spherical_offsets_by(position[0] * u.mas, position[1] * u.mas)
-        objtab['cenra'][i] = center.ra.deg
-        objtab['cendec'][i] = center.dec.deg
+        positions[i] = position
+        updated[i] = True
         objtab['cenpmra'][i], objtab['cenpmdec'][i] = motion
         objtab['pm_fitted'][i] = use_motion
+    centers = origins[updated].spherical_offsets_by(positions[updated, 0] * u.mas,
+                                                    positions[updated, 1] * u.mas)
+    objtab['cenra'][updated] = centers.ra.deg
+    objtab['cendec'][updated] = centers.dec.deg
     return objtab
 
 
@@ -649,7 +755,7 @@ def make_magnitudes(meastab,iminfo,zeropoint=25.0):
 
     return meastab
 
-def compute_image_coordinates(objtab,wcs,imtime,refepoch):
+def compute_image_coordinates(objtab,wcs,imtime,refepoch, *, projection=None):
     """
     Compute ra/dec and x/y coordinates for a given image.
     This takes the epoch of the image and proper motion into account.
@@ -690,7 +796,10 @@ def compute_image_coordinates(objtab,wcs,imtime,refepoch):
         np.asarray(objtab['cenpmdec']) * years * u.mas,
     )
     ra, dec = position.ra.deg, position.dec.deg
-    x, y = wcs.world_to_pixel(position)
+    if projection is None:
+        x, y = wcs.world_to_pixel(position)
+    else:
+        x, y = projection.to_pixels(ra, dec).T
 
     return ra,dec,x,y
     
@@ -769,64 +878,156 @@ def average_photometry(objtab,meastab,objindex,iminfo):
 
     return objtab
 
-def _fit_exposure(info, statefile, objects, measurements, refepoch, recenter):
+@contextmanager
+def _scratch_image(statefile, weightfile):
+    """Map one spilled exposure and release both files before cleanup."""
+    with ExitStack() as mappings:
+        mapped = np.load(statefile, mmap_mode='r+')
+        mappings.callback(mapped._mmap.close)
+        weights = np.load(weightfile, mmap_mode='r')
+        mappings.callback(weights._mmap.close)
+        # Sky was removed once. A broadcast zero avoids another full image.
+        # Shared updates survive reopening without a synchronous disk write.
+        yield _weighted_residual(mapped, weights)
+
+
+def _weighted_residual(data, weights):
+    residual = CCDData(data, sky=np.broadcast_to(0., data.shape))
+    residual._forced_weights = weights
+    return residual
+
+
+class _ExposureStore:
+    """Keep residual and inverse-variance planes in RAM until the cache is full."""
+
+    def __init__(self, stack, budget_bytes, scratch_dir):
+        self.stack = stack
+        self.budget_bytes = budget_bytes
+        self.scratch_dir = scratch_dir
+        self.directory = None
+        self.ram = {}
+        self.spilled = {}
+        self.ram_bytes = 0
+        self.disk_bytes = 0
+
+    @contextmanager
+    def open(self, index, info):
+        if index not in self.ram and index not in self.spilled:
+            image = CCDData.read(info['file'])
+            error = image.error
+            image.data[:] -= image.sky
+            invalid = ~np.isfinite(image.data)
+            image.data[invalid] = 0
+            weights = np.array(error, dtype=np.float64, order='C', copy=True)
+            weights[invalid | ~np.isfinite(weights) | (weights <= 0)] = 1e30
+            np.maximum(weights, 1, out=weights)
+            np.square(weights, out=weights)
+            np.reciprocal(weights, out=weights)
+            total_bytes = image.data.nbytes + weights.nbytes
+            if self.ram_bytes + total_bytes <= self.budget_bytes:
+                # Detach the two planes from the original FITS metadata and sky.
+                self.ram[index] = _weighted_residual(image.data, weights)
+                self.ram_bytes += total_bytes
+            else:
+                if self.directory is None:
+                    self.directory = Path(self.stack.enter_context(
+                        TemporaryDirectory(prefix='prometheus-forced-', dir=self.scratch_dir)
+                    ))
+                statefile = self.directory / f'{index}.npy'
+                weightfile = self.directory / f'{index}.weight.npy'
+                np.save(statefile, image.data)
+                np.save(weightfile, weights)
+                self.spilled[index] = (statefile, weightfile)
+                self.disk_bytes += total_bytes
+            del image, error, weights, invalid
+
+        if index in self.ram:
+            yield self.ram[index]
+        else:
+            with _scratch_image(*self.spilled[index]) as image:
+                yield image
+
+
+def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
+                  projection_mode, projection_tolerance, weighting):
     """Update one residual image and record independent centroid corrections."""
     if not len(measurements):
         return
     psf, wcs = info['psf'], info['wcs']
-    if statefile.exists():
-        with statefile.open('rb') as state:
-            residual = pickle.load(state)
-    else:
-        residual = CCDData.read(info['file'])
-        _ = residual.error
-        residual.data[:] -= residual.sky
-
-    epoch = Time(info['jd'], format='jd')
-    ra, dec, x, y = compute_image_coordinates(objects, wcs, epoch, refepoch)
-    old_positions = np.column_stack((measurements['x'], measurements['y']))
-    proposed = measurements.copy()
-    proposed['x'][:], proposed['y'][:] = x, y
-    # Cache the fitting radius per exposure. Empirical FWHM requires evaluating
-    # the PSF stamp and tracing its half-maximum contour.
-    if 'fitradius' not in info:
-        info['fitradius'] = 0.5 * psf.fwhm()
-    fitradius = info['fitradius']
-    native = _solve_native(psf, residual, proposed, fitradius, recenter, old_positions)
-    if native is not None:
-        result, residual = native
-    else:
-        ny, nx = residual.shape
-        inside = (x >= 0) & (x < nx) & (y >= 0) & (y < ny)
-        moved = ((measurements['amp'] > 0)
-                 & ((measurements['x'] != x) | (measurements['y'] != y)))
-        if np.any(moved):
-            psf.add(residual.data, measurements[moved], nocopy=True)
-        active_moved = moved & inside
-        if np.any(active_moved):
-            psf.sub(residual.data, proposed[active_moved], nocopy=True)
-        result = proposed
+    with store.open(index, info) as residual:
+        epoch = Time(info['jd'], format='jd')
+        projection = info.get('projection') if recenter else None
+        ra, dec, x, y = compute_image_coordinates(
+            objects, wcs, epoch, refepoch, projection=projection)
+        if projection_mode != 'exact' and 'projection' not in info:
+            info['projection'] = build_projection(
+                projection_mode, wcs, residual.shape, np.column_stack((x, y)),
+                projection_tolerance)
+        old_positions = np.column_stack((measurements['x'], measurements['y']))
+        proposed = measurements.copy()
+        proposed['x'][:], proposed['y'][:] = x, y
+        # Cache the fitting radius per exposure. Empirical FWHM requires evaluating
+        # the PSF stamp and tracing its half-maximum contour.
+        if 'fitradius' not in info:
+            info['fitradius'] = 0.5 * psf.fwhm()
+        fitradius = info['fitradius']
+        native = _solve_native(psf, residual, proposed, fitradius, recenter, old_positions)
+        if native is not None:
+            result, residual = native
+        else:
+            ny, nx = residual.shape
+            inside = (x >= 0) & (x < nx) & (y >= 0) & (y < ny)
+            moved = ((measurements['amp'] > 0)
+                     & ((measurements['x'] != x) | (measurements['y'] != y)))
+            if np.any(moved):
+                psf.add(residual.data, measurements[moved], nocopy=True)
+            active_moved = moved & inside
+            if np.any(active_moved):
+                psf.sub(residual.data, proposed[active_moved], nocopy=True)
+            result = proposed
+            for name in _PIXEL_COVARIANCE:
+                result[name][~inside] = np.nan
+            for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
+                result[name][~inside] = 0
+            if np.any(inside):
+                active, residual = solve(psf, residual, proposed[inside],
+                                         fitradius=fitradius, recenter=recenter)
+                result[inside] = active
+        measurements['ra'][:], measurements['dec'][:] = ra, dec
+        measurements['x'][:], measurements['y'][:] = x, y
+        measurements['damp'][:] = result['amp'] - measurements['amp']
         for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
-            result[name][~inside] = 0
-        if np.any(inside):
-            active, residual = solve(psf, residual, proposed[inside],
-                                     fitradius=fitradius, recenter=recenter)
-            result[inside] = active
-    measurements['ra'][:], measurements['dec'][:] = ra, dec
-    measurements['x'][:], measurements['y'][:] = x, y
-    measurements['damp'][:] = result['amp'] - measurements['amp']
-    for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
-        measurements[name][:] = result[name]
-    revised = wcs.pixel_to_world(x + result['dx'], y + result['dy'])
-    measurements['dra'][:] = (revised.ra.deg - ra + 180.0) % 360.0 - 180.0
-    measurements['ddec'][:] = revised.dec.deg - dec
-    with statefile.open('wb') as state:
-        pickle.dump(residual, state, protocol=pickle.HIGHEST_PROTOCOL)
+            measurements[name][:] = result[name]
+        if recenter:
+            for name in _PIXEL_COVARIANCE:
+                measurements[name][:] = result[name]
+            for error, variance in (('dxerr', 'cov_xx'), ('dyerr', 'cov_yy')):
+                measurements[error][:] = np.sqrt(np.where(result[variance] > 0,
+                                                          result[variance], np.nan))
+            cx, cy = x + result['dx'], y + result['dy']
+            if projection is None:
+                revised = wcs.pixel_to_world(cx, cy)
+                corrected_ra, corrected_dec = revised.ra.deg, revised.dec.deg
+            else:
+                corrected_ra, corrected_dec = projection.to_world(np.column_stack((cx, cy))).T
+            measurements['dra'][:] = (corrected_ra - ra + 180.0) % 360.0 - 180.0
+            measurements['ddec'][:] = corrected_dec - dec
+            if weighting == 'centroid':
+                covariance = _covariance_matrix(np.column_stack(
+                    [result[name] for name in _PIXEL_COVARIANCE]))
+                sky_cov = _sky_centroid_covariance(wcs, projection, cx, cy, corrected_dec, covariance)
+                for name, a, b in zip(_SKY_COVARIANCE, (0, 0, 1), (0, 1, 1)):
+                    measurements[name][:] = sky_cov[:, a, b]
+        else:
+            measurements['dra'][:] = 0
+            measurements['ddec'][:] = 0
 
 
 def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            verbose=True, *, minfitpm=3, mindeltat=365.25,
-           position_tolerance=0.001, flux_tolerance=0.001):
+           position_tolerance=0.001, flux_tolerance=0.001, scratch_dir=None,
+           ram_budget_mib=256, projection_mode='exact', projection_tolerance_mas=0.1,
+           astrometry_weighting='centroid'):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -835,12 +1036,31 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     measured in arcseconds across the observing span. Flux convergence is
     measured relative to amplitude or its uncertainty, whichever is larger.
 
+    Cache up to ram_budget_mib MiB of residual and inverse-variance planes in RAM.
+    Exposures that do not fit spill to temporary files under scratch_dir
+    (the system temporary directory by default). Use zero to always spill.
+    The budget excludes catalogs and the working arrays for the active exposure.
+
+    The astrometric fit uses per-visit centroid covariance by default.
+    Set astrometry_weighting='snr' to use flux S/N weighting.
+
+    Set projection_mode to 'affine' or 'polynomial' to test native WCS
+    approximations during sweeps. The output uses the full WCS.
+
     Returns the source catalog and the per-exposure measurement table.
     """
     if maxiter < 1 or minfitpm < 2 or not np.isfinite(mindeltat) or mindeltat < 0:
         raise ValueError('maxiter must be positive, minfitpm >= 2 and mindeltat >= 0')
     if not (0 < position_tolerance < np.inf and 0 < flux_tolerance < np.inf):
         raise ValueError('position_tolerance and flux_tolerance must be positive and finite')
+    if not np.isfinite(ram_budget_mib) or ram_budget_mib < 0:
+        raise ValueError('ram_budget_mib must be finite and non-negative')
+    if astrometry_weighting not in ('centroid', 'snr'):
+        raise ValueError('astrometry_weighting must be centroid or snr')
+    if projection_mode not in ('exact', 'affine', 'polynomial'):
+        raise ValueError('projection_mode must be exact, affine or polynomial')
+    if not 0 < projection_tolerance_mas < np.inf:
+        raise ValueError('projection_tolerance_mas must be positive and finite')
     iminfo = getimageinfo([os.fspath(file) for file in files], verbose=verbose)
     if not iminfo:
         raise ValueError('No images with companion Prometheus files to process')
@@ -862,15 +1082,19 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     span = np.max(np.abs(dates - refepoch.jd)) / 365.25
 
     settled = False
-    with TemporaryDirectory(prefix='prometheus-forced-') as directory:
+    with ExitStack() as storage:
+        store = _ExposureStore(storage, int(ram_budget_mib * 1024**2), scratch_dir)
         for iteration in range(maxiter + 2):
             final = iteration > maxiter or settled
             for i, info in enumerate(iminfo):
                 start = info['startmeas']
                 rows = measurements[start:start + info['nmeas']]
-                _fit_exposure(info, Path(directory) / f'{i}.pickle',
+                _fit_exposure(info, store, i,
                               objects[rows['objindex']], rows, refepoch,
-                              recenter=iteration > 0 and not final)
+                              recenter=iteration > 0 and not final,
+                              projection_mode=projection_mode,
+                              projection_tolerance=projection_tolerance_mas,
+                              weighting=astrometry_weighting)
             if final:
                 break
             if iteration == 0:
@@ -878,7 +1102,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
 
             previous = objects.copy()
             update_object(objects, measurements, indices, refepoch, fitpm=fitpm,
-                          minfitpm=minfitpm, mindeltat=mindeltat)
+                          minfitpm=minfitpm, mindeltat=mindeltat, weighting=astrometry_weighting)
             old = SkyCoord(previous['cenra'], previous['cendec'], unit='deg')
             new = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
             motion_change = np.hypot(objects['cenpmra'] - previous['cenpmra'],
@@ -896,6 +1120,14 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                 print(f'Sweep {iteration}: {np.count_nonzero(objects["converged"])} '
                       f'of {len(objects)} sources converged')
 
+    objects.meta['astrometry_weighting'] = astrometry_weighting
+    objects.meta['projection_mode'] = projection_mode
+    objects.meta['projection_exposures'] = sum(info.get('projection') is not None for info in iminfo)
+    objects.meta.update(residual_ram_bytes=store.ram_bytes,
+                        residual_disk_bytes=store.disk_bytes,
+                        residual_ram_exposures=len(store.ram),
+                        residual_disk_exposures=len(store.spilled))
+    del store
     valid = (measurements['npix'] > 0) & np.isfinite(measurements['chisq'])
     ids = measurements['objindex'][valid]
     count = np.bincount(ids, minlength=len(objects))

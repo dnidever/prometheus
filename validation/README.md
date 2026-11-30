@@ -42,3 +42,16 @@ python validation/run.py --case asymmetric-lookup --seed 901
 The checks in `run.py` use scenario-specific limits so material changes in
 recovery or photometric accuracy cause a nonzero exit status. Wall time is
 reported for comparison across runs. The suite runs independently of pytest.
+
+## Multi-exposure forced photometry
+
+```bash
+python validation/forced.py --output forced-report.json
+```
+
+The default uses ten rotated and dithered exposures and 225 injected sources
+with independent fluxes and linear proper motions. The report checks recovery,
+convergence, astrometry, photometry, and scratch cleanup. Use `--size` to
+increase the exposure dimensions for memory and I/O checks and
+`--scratch-dir` to choose the parent location for temporary files. Use
+`--ram-budget-mib 0` to exercise the memory-mapped path for every exposure.

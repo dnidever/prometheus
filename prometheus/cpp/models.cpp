@@ -2321,7 +2321,8 @@ bool forced_centroid_step(
     const PixelBox& fit, py::ssize_t nx, const Real* data, const double* weights,
     DoubleArray& parameters, double old_amp, double xc, double yc, double radius,
     int osamp, Parse parse, Evaluate evaluate, const BilinearPsf* lookup,
-    double& amplitude, double& dx, double& dy, double& variance_factor) {
+    double& amplitude, double& dx, double& dy, double& variance_factor,
+    std::array<double, 3>& centroid_covariance) {
     const LocalVector initial{old_amp > 0 ? old_amp : 1.0, xc, yc, 0};
     const double norm = 1.0 / (osamp * osamp);
     const auto visit = [&](const LocalVector& trial, int derivatives, auto consume) {
@@ -2419,6 +2420,11 @@ bool forced_centroid_step(
     dx = fitted[1] - xc;
     dy = fitted[2] - yc;
     variance_factor = inverse_column[0];
+    LocalVector inverse_x{}, inverse_y{};
+    if (solve_star_step(covariance_normal, LocalVector{0, 1, 0, 0}, 4, inverse_x) &&
+        solve_star_step(covariance_normal, LocalVector{0, 0, 1, 0}, 4, inverse_y)) {
+        centroid_covariance = {inverse_x[1], (inverse_x[2] + inverse_y[1]) / 2, inverse_y[2]};
+    }
     return true;
 }
 
@@ -2450,7 +2456,7 @@ py::object forced_amplitudes(
     }
     // Keep the original image intact if any source needs the Python fallback.
     py::array_t<Real> residual({ny, nx}, image.data());
-    DoubleArray result({stars.size(), Recenter ? py::ssize_t{6} : py::ssize_t{4}});
+    DoubleArray result({stars.size(), Recenter ? py::ssize_t{9} : py::ssize_t{4}});
     auto out = result.mutable_unchecked<2>();
     auto* data = residual.mutable_data();
     const auto* weight = weights.data();
@@ -2519,7 +2525,7 @@ py::object forced_amplitudes(
         }
         const double xc = x.data()[star], yc = y.data()[star], old_amp = amplitude.data()[star];
         if (!inside(xc, yc) && relocate) {
-            for (int k = 0; k < (Recenter ? 6 : 4); ++k) {
+            for (int k = 0; k < (Recenter ? 9 : 4); ++k) {
                 out(i, k) = 0.0;
             }
             continue;
@@ -2562,11 +2568,12 @@ py::object forced_amplitudes(
             footprint_values([&](Real& pixel, double model) { pixel += old_amp * model; });
         }
         double fitted = 0, dx = 0, dy = 0, variance_factor = 0;
+        std::array<double, 3> centroid_covariance{};
         if constexpr (Recenter) {
             const auto solve = [&](auto parse, auto evaluate) {
                 return forced_centroid_step(fit, nx, data, weight, parameters,
                                             old_amp, xc, yc, radius, osamp, parse, evaluate, lookup,
-                                            fitted, dx, dy, variance_factor);
+                                            fitted, dx, dy, variance_factor, centroid_covariance);
             };
             bool solved = false;
             visit_psf(psf_type, [&](auto parse, auto evaluate) { solved = solve(parse, evaluate); });
@@ -2602,6 +2609,7 @@ py::object forced_amplitudes(
         if constexpr (Recenter) {
             out(i, 4) = dx;
             out(i, 5) = dy;
+            std::copy(centroid_covariance.begin(), centroid_covariance.end(), &out(i, 6));
         }
         // The outer astrometry loop consumes dx/dy. This residual still
         // substitutes the new amplitude at the catalog coordinates.
@@ -2771,8 +2779,56 @@ py::tuple empirical2d(
 
 }  // namespace
 
+// Evaluate either a shared tensor polynomial or a bank of local affine maps.
+static py::array_t<double> project_forced_coordinates(
+    py::array_t<double, py::array::c_style | py::array::forcecast> points,
+    py::array_t<double, py::array::c_style | py::array::forcecast> coefficients) {
+    auto xy = points.unchecked<2>();
+    if (xy.shape(1) != 2) {
+        throw py::value_error("projection points must have two columns");
+    }
+    py::array_t<double> result({xy.shape(0), py::ssize_t(2)});
+    auto out = result.mutable_unchecked<2>();
+    if (coefficients.ndim() == 2) {
+        auto affine = coefficients.unchecked<2>();
+        if (affine.shape(0) != xy.shape(0) || affine.shape(1) != 8) {
+            throw py::value_error("expected eight affine coefficients per point");
+        }
+        py::gil_scoped_release release;
+        for (py::ssize_t i = 0; i < xy.shape(0); ++i) {
+            const double x = xy(i, 0) - affine(i, 0);
+            const double y = xy(i, 1) - affine(i, 1);
+            for (py::ssize_t k = 0; k < 2; ++k) {
+                out(i, k) = affine(i, 2 + k) + x * affine(i, 4 + 2*k)
+                            + y * affine(i, 5 + 2*k);
+            }
+        }
+    } else {
+        auto poly = coefficients.unchecked<3>();
+        if (poly.shape(0) != 2) {
+            throw py::value_error("expected two polynomial outputs");
+        }
+        py::gil_scoped_release release;
+        for (py::ssize_t i = 0; i < xy.shape(0); ++i) {
+            for (py::ssize_t k = 0; k < 2; ++k) {
+                double value = 0.0;
+                for (py::ssize_t j = poly.shape(1); j-- > 0;) {
+                    double row = 0.0;
+                    for (py::ssize_t l = poly.shape(2); l-- > 0;) {
+                        row = row * xy(i, 1) + poly(k, j, l);
+                    }
+                    value = value * xy(i, 0) + row;
+                }
+                out(i, k) = value;
+            }
+        }
+    }
+    return result;
+}
+
 PYBIND11_MODULE(_models_cpp, module) {
     bind_extraction(module);
+    module.def("project_forced_coordinates", &project_forced_coordinates);
     module.def("group_model_jacobian", &group_model_jacobian,
                py::arg("x"), py::arg("y"), py::arg("star_pixels"),
                py::arg("stars"), py::arg("parameters"), py::arg("psf_type"),

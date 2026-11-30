@@ -37,7 +37,13 @@ To allow linear proper motion, use ``fitpm=True`` (the default).
 
 The default motion fit requires at least three distinct observation times
 spanning at least 365.25 days for each source. Sources with insufficient
-coverage use a single sky position. ``cenra`` and ``cendec`` are in degrees
+coverage use a single sky position. The astrometric fit weights each visit
+by its two-dimensional centroid covariance, propagated through the local
+WCS into east and north. Visits with unusable covariance are excluded from
+that weighted fit. If none has usable covariance for a source, the fit
+uses flux signal-to-noise weights. Set ``astrometry_weighting="snr"`` to
+use those weights throughout. The measurement table records the centroid
+covariance from the last update in pixel² and mas². ``cenra`` and ``cendec`` are in degrees
 at the reference epoch, which is the mean observation time unless
 ``refepoch`` is set to an Astropy ``Time``. The reference epoch is recorded
 in ``sources.meta["refepoch_jd"]``. The ``cenpmra`` and ``cenpmdec`` columns
@@ -58,3 +64,44 @@ centroid correction. This includes analytic PSFs with bilinear lookup
 corrections and optional fine cores. Astropy applies the supplied WCS, and the shared astrometry
 combines the results from all exposures. Companion PSFs saved with cubic
 interpolation use the Python exposure fitter.
+
+Temporary storage
+-----------------
+
+Forced photometry processes one exposure at a time and subtracts the sky
+on its first visit. It keeps residual and inverse-variance planes in RAM up to
+a 256 MiB cache budget by default. Exposures that do not fit in the remaining
+budget use temporary NumPy files. On each later sweep, the fitter maps those
+files and updates the residual in place. Temporary files are removed when
+fitting finishes or raises an exception.
+
+Set ``ram_budget_mib`` to change the cache size or to zero to memory-map every
+exposure. Set ``scratch_dir`` to an existing directory to choose where the
+files are created. Otherwise the system temporary directory is used.
+
+.. code-block:: python
+
+    sources, measurements = forced(
+        files, ram_budget_mib=512, scratch_dir="/path/to/scratch"
+    )
+
+Two double-precision planes take about 16 bytes per pixel. This budget covers
+the cached planes. Working arrays and source catalogs use additional memory.
+The output source table metadata reports the number of exposures and plane
+bytes in RAM and on disk.
+
+Experimental WCS projections
+----------------------------
+
+The fitter uses the full Astropy WCS by default. To compare native
+approximations during the update sweeps, set ``projection_mode="affine"``
+for a local transform per source and exposure, or
+``projection_mode="polynomial"`` for a shared model per detector image.
+Both modes evaluate the approximations in C++.
+
+The fitter checks each approximation against the full WCS during setup.
+``projection_tolerance_mas`` sets the sampled error threshold and defaults
+to 0.1 mas. The affine mode uses the full WCS for points outside the
+local half-pixel range or whose affine checks fail. The polynomial mode
+uses the full WCS outside the fitted domain or if the detector model
+fails validation. Final coordinates use the full WCS in all modes.
