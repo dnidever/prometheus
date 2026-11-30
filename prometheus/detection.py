@@ -43,10 +43,13 @@ except ImportError:
 
 def nativedetect(image, nsigma=1.5, fwhm=3.0, minarea=3, kernel=None,
                  maskthresh=0.0, segmentation_map=False, background=None,
-                 *, deblend=False, deblend_sigma=2.0, deblend_cont=0.005):
+                 *, deblend=False, deblend_sigma=2.0, deblend_cont=0.005,
+                 filtered_noise=False):
     """Detect connected sources with a native threshold and optional smoothing.
 
-    Thresholds are in units of the local pixel error. A component must have
+    Thresholds use local pixel errors by default. Set filtered_noise=True
+    to calibrate those errors against the filtered image on a spatial mesh.
+    A component must have
     at least minarea connected pixels. Set deblend=True to split components
     at significant peaks. deblend_sigma sets the peak-to-saddle contrast in
     local error units and deblend_cont sets the minimum component flux fraction.
@@ -74,7 +77,7 @@ def nativedetect(image, nsigma=1.5, fwhm=3.0, minarea=3, kernel=None,
         raise ValueError("The detection kernel must have finite nonnegative weights and positive sum")
     catalog, labels = detect_sources(
         image.data, background, image.error, mask, kernel, nsigma, minarea, segmentation_map,
-        deblend, deblend_sigma, deblend_cont,
+        deblend, deblend_sigma, deblend_cont, filtered_noise,
     )
     names = ("x", "y", "a", "b", "theta", "flux", "cflux", "npix",
              "xmin", "xmax", "ymin", "ymax", "flags", "peak", "xpeak",
@@ -332,7 +335,7 @@ def peaks(image,nsigma=1.5,thresh=None):
     
 def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=32,
            deblend_cont=0.000015,kernel=None,maskthresh=0.0,verbose=False,
-           segmentation_map=False, *, native_deblend=False, deblend_sigma=2.0):
+           segmentation_map=False, *, native_deblend=False, deblend_sigma=2.0, filtered_noise=False):
     """
     Detection algorithm
 
@@ -365,6 +368,9 @@ def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=3
        Split touching components in the native detector. Default is False.
     deblend_sigma : float, optional
        Peak-to-saddle contrast in local error units for native deblending.
+    filtered_noise : bool, optional
+       For native detection, estimate the local noise scale after filtering.
+       Default is False.
 
     Returns
     -------
@@ -400,7 +406,8 @@ def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=3
         return nativedetect(image, nsigma=nsigma, fwhm=fwhm, minarea=minarea,
                             kernel=kernel, maskthresh=maskthresh,
                             segmentation_map=segmentation_map, deblend=native_deblend,
-                            deblend_sigma=deblend_sigma, deblend_cont=deblend_cont)
+                            deblend_sigma=deblend_sigma, deblend_cont=deblend_cont,
+                            filtered_noise=filtered_noise)
 
 
     # DAOFinder

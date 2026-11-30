@@ -26,11 +26,27 @@ except ImportError:
     import builtins # Python 3
 
     
+def _psf_detection_kernel(psf, image_shape, mode):
+    """Sample the learned PSF or a circular Gaussian on the same grid."""
+    fwhm = psf.fwhm()
+    if not np.isfinite(fwhm) or fwhm <= 0:
+        raise ValueError("Detection requires a finite, positive PSF FWHM")
+    radius = min(int(np.ceil(1.5 * fwhm)), int(np.ceil(psf.radius)))
+    grid = np.arange(-radius, radius + 1)
+    if mode == "gaussian":
+        return np.exp(-0.5 * (grid / (fwhm / 2.35482))**2)
+    yc, xc = (size // 2 for size in image_shape)
+    y, x = np.meshgrid(yc + grid, xc + grid, indexing="ij")
+    # The native detector cross-correlates this stamp with the image.
+    return np.maximum(psf(x, y, [1.0, xc, yc]), 0.0)
+
+
 # run PSF fitting on an image
 def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
-        timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False):
+        timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,
+        detfwhm=3.0,det_filtered_noise=False,psf_detection=None):
     """
     Run PSF photometry on an image.
 
@@ -52,6 +68,17 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
        detection is only performed once.
     ndetsigma : float, optional
       Detection threshold in units of sigma.  Default is 1.5.
+    detfwhm : float or None, optional
+      Gaussian detection filter FWHM in pixels. Default is 3.0. Use
+      None to disable smoothing in the native detector.
+    det_filtered_noise : bool, optional
+      Calibrate native detection thresholds using the filtered image.
+      Default is False.
+    psf_detection : {None, "psf", "gaussian"}, optional
+      Bootstrap the PSF from an initial detection pass at at least 3 sigma
+      and detect again on the original image using the learned PSF or a
+      Gaussian of the same FWHM. Available with native detection.
+      Default is None, which uses one detection pass before fitting.
     snrthresh : float, optional
        Signal-to-Noise threshold for detections.  Default is 5.
     psfsubnei : boolean, optional
@@ -128,6 +155,32 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
     
     residim = image.copy()
     sep_detection = str(detmethod).lower() == 'sep'
+    if psf_detection not in (None, "psf", "gaussian"):
+        raise ValueError('psf_detection must be None, "psf", or "gaussian"')
+    if psf_detection is not None and str(detmethod).lower() != "native":
+        raise ValueError("PSF-based redetection requires the native detector")
+    detection_kernel = None
+
+    def detect_and_measure(frame, threshold, kernel, iteration):
+        catalog = detection.detect(
+            frame, method=detmethod, nsigma=threshold, fwhm=detfwhm,
+            kernel=kernel, verbose=verbose, native_deblend=native_deblend,
+            filtered_noise=det_filtered_noise,
+        )
+        if len(catalog):
+            catalog['ndetiter'] = iteration + 1
+            if verbose:
+                print(str(len(catalog)) + ' objects detected')
+                print('Step 2: Aperture photometry')
+            catalog = aperture.aperphot(frame, catalog, method="sep" if sep_detection else "native")
+        return catalog
+
+    def select_detections(catalog):
+        catalog = catalog[(catalog['snr'] >= snrthresh) & np.isfinite(catalog['mag_auto'])]
+        catalog['id'] = np.arange(len(catalog)) + 1
+        if verbose:
+            print('%d objects left after S/N=%5.1f cut' % (len(catalog), snrthresh))
+        return catalog
 
     # Processing steps
     #-----------------
@@ -143,39 +196,18 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         if sep_detection:
             residim._skyfunc = sepsky
             residim._sky = None
-        objects = detection.detect(residim,method=detmethod,
-                                   nsigma=ndetsigma,verbose=verbose,native_deblend=native_deblend)
+        seed_pass = niter == 0 and psf_detection is not None
+        threshold = max(ndetsigma, 3.0) if seed_pass else ndetsigma
+        objects = detect_and_measure(residim, threshold, detection_kernel, niter)
         if len(objects) == 0:
             if niter == 0:
                 return None, None, None, None
             break
-        objects['ndetiter'] = niter+1
-        if verbose:
-            print(str(len(objects))+' objects detected')
-    
-        # 2) Aperture photometry
-        #-----------------------
-        if verbose:
-            print('Step 2: Aperture photometry')    
-        objects = aperture.aperphot(residim, objects, method="sep" if sep_detection else "native")
-        nobjects = len(objects)
-        # Bright and faint limit, use 5th and 95th percentile
-        if niter==0:
-            minmag, maxmag = np.nanpercentile(objects['mag_auto'],(5,95))
-            if verbose:
-                print('Min/Max mag: %5.2f, %5.2f' % (minmag,maxmag))
-
-        # Imposing S/N cut
-        gd, = np.where((objects['snr'] >= snrthresh) & np.isfinite(objects['mag_auto']))
-        if len(gd)==0:
+        objects = select_detections(objects)
+        if len(objects) == 0:
             print('No objects passed S/N cut')
-            return None,None,None,None
-        objects = objects[gd]
-        objects['id'] = np.arange(len(objects))+1  # renumber
-        if verbose:
-            print('%d objects left after S/N=%5.1f cut' % (len(objects),snrthresh))
+            return None, None, None, None
 
-                
         # 3) Construct the PSF
         #---------------------        
         #  only on first iteration
@@ -209,12 +241,23 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
                 oldnpix = psf.npix
                 psf.trim(psftrim)
                 if verbose:
-                    print('Trimming PSF size from '+str(oldnpix)+' to '+str(self.npix))
+                    print('Trimming PSF size from '+str(oldnpix)+' to '+str(psf.npix))
             if verbose:
                 print('Final PSF: '+str(psf))
                 gd, = np.where(psfcat['reject']==0)
                 print('Median RMS:  %.4f' % np.median(psfcat['rms'][gd]))
                 
+        if seed_pass:
+            detection_kernel = _psf_detection_kernel(psf, image.shape, psf_detection)
+            if verbose:
+                print('Detecting again with the measured PSF')
+            objects = detect_and_measure(residim, ndetsigma, detection_kernel, niter)
+            if len(objects) == 0:
+                return None, None, None, None
+            objects = select_detections(objects)
+            if len(objects) == 0:
+                return None, None, None, None
+
         # 4) Run on all sources
         #----------------------
         # If niter>0, then use combined object catalog

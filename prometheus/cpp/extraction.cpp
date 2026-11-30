@@ -290,9 +290,65 @@ std::vector<std::vector<Index>> split_component(
 
 using Source = std::array<double, 18>;
 
+std::vector<float> calibrated_filtered_error(const std::vector<float>& filtered,
+                                             const std::vector<std::uint8_t>& valid,
+                                             const float* error, Index ny, Index nx) {
+    constexpr Index box = 128;
+    const Index mx = (nx - 1) / box + 1, my = (ny - 1) / box + 1;
+    std::vector<float> scales(mx * my, 0), valid_scales, samples;
+    for (Index iy = 0; iy < my; ++iy) {
+        for (Index ix = 0; ix < mx; ++ix) {
+            samples.clear();
+            for (Index y = iy * box; y < std::min((iy + 1) * box, ny); y += 3) {
+                for (Index x = ix * box; x < std::min((ix + 1) * box, nx); x += 3) {
+                    const Index p = y * nx + x;
+                    if (valid[p]) {
+                        const float sample = filtered[p] / error[p];
+                        if (std::isfinite(sample)) {
+                            samples.push_back(sample);
+                        }
+                    }
+                }
+            }
+            if (samples.size() >= 24) {
+                const float center = median(samples);
+                for (auto& value : samples) {
+                    value = std::abs(value - center);
+                }
+                const float scale = 1.4826f * median(samples);
+                if (scale > 0 && std::isfinite(scale)) {
+                    scales[iy * mx + ix] = scale;
+                    valid_scales.push_back(scale);
+                }
+            }
+        }
+    }
+    const float fallback = valid_scales.empty() ? 1.0f : median(valid_scales);
+    for (auto& scale : scales) {
+        if (!(scale > 0)) {
+            scale = fallback;
+        }
+    }
+    const auto xi = interpolation(nx, box, mx);
+    const auto yi = interpolation(ny, box, my);
+    std::vector<float> calibrated(nx * ny);
+    for (Index y = 0; y < ny; ++y) {
+        const auto [y0, y1, fy] = yi[y];
+        for (Index x = 0; x < nx; ++x) {
+            const auto [x0, x1, fx] = xi[x];
+            const double top = (1 - fx) * scales[y0 * mx + x0] + fx * scales[y0 * mx + x1];
+            const double bottom = (1 - fx) * scales[y1 * mx + x0] + fx * scales[y1 * mx + x1];
+            const Index p = y * nx + x;
+            calibrated[p] = error[p] * ((1 - fy) * top + fy * bottom);
+        }
+    }
+    return calibrated;
+}
+
 py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage& error,
                  const Mask& mask, const FloatImage& kernel, double nsigma, Index minarea,
-                 bool segmentation, bool deblend, double prominence, double contrast) {
+                 bool segmentation, bool deblend, double prominence, double contrast,
+                 bool filtered_noise) {
     if (data.ndim() != 2 || data.size() == 0 || !std::isfinite(nsigma) ||
         nsigma <= 0 || minarea < 1 || !std::isfinite(prominence) || prominence <= 0 ||
         !std::isfinite(contrast) || contrast < 0 || contrast > 1 || (kernel.ndim() != 1 && kernel.ndim() != 2) ||
@@ -325,8 +381,13 @@ py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage
         } else {
             filter_image(values, selected, filtered.data(), ny, nx, kernel);
         }
+        std::vector<float> calibrated;
+        if (filtered_noise) {
+            calibrated = calibrated_filtered_error(filtered, selected, sigma, ny, nx);
+        }
+        const auto* detection_sigma = calibrated.empty() ? sigma : calibrated.data();
         for (Index p = 0; p < size; ++p) {
-            selected[p] = selected[p] && filtered[p] > nsigma * sigma[p];
+            selected[p] = selected[p] && filtered[p] > nsigma * detection_sigma[p];
         }
         if (segmentation) {
             std::fill_n(label, size, 0);
@@ -370,7 +431,7 @@ py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage
                                static_cast<double>(xmin), static_cast<double>(xmax),
                                static_cast<double>(ymin), static_cast<double>(ymax), static_cast<double>(flags),
                                values[peak], static_cast<double>(peak % nx), static_cast<double>(peak / nx),
-                               nsigma * sigma[peak], std::sqrt(a*b) * 2.35});
+                               nsigma * detection_sigma[peak], std::sqrt(a*b) * 2.35});
         };
         for (Index start = 0; start < size; ++start) {
             if (!selected[start]) {
@@ -395,7 +456,7 @@ py::tuple detect(const FloatImage& data, const FloatImage& sky, const FloatImage
                 continue;
             }
             if (deblend && component.size() / 2 >= static_cast<std::size_t>(minarea)) {
-                const auto groups = split_component(component, membership, filtered, sigma,
+                const auto groups = split_component(component, membership, filtered, detection_sigma,
                                                     nx, ny, minarea, prominence, contrast);
                 for (const auto& region : groups) {
                     measure(region, groups.size() > 1);
@@ -895,7 +956,8 @@ void bind_extraction(py::module_& module) {
     module.def("detect_sources", &detect, py::arg("data"), py::arg("sky"), py::arg("error"),
                py::arg("mask"), py::arg("kernel"), py::arg("nsigma"), py::arg("minarea"),
                py::arg("segmentation"), py::arg("deblend") = false,
-               py::arg("prominence") = 2.0, py::arg("contrast") = 0.005);
+               py::arg("prominence") = 2.0, py::arg("contrast") = 0.005,
+               py::arg("filtered_noise") = false);
     module.def("measure_morphology", &morphology);
     module.def("measure_apertures", &apertures,
                py::arg("data"), py::arg("sky"), py::arg("errors"), py::arg("mask"),

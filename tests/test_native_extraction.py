@@ -137,3 +137,55 @@ def test_ccddata_preserves_selected_sky_estimator():
     image = CCDData(np.ones((8, 9)), skyfunc=constant_sky)
     for view in (image, image.copy(), image[1:7, 2:6]):
         np.testing.assert_array_equal(view.sky, np.full(view.shape, 40.))
+
+
+def test_native_filtered_noise_tracks_noise_across_image():
+    rng = np.random.default_rng(81)
+    y, x = np.mgrid[:256, :256]
+    noise = np.where(x < 128, 0.5, 2.0)
+    data = rng.normal(0, noise)
+    for xc in [63, 191]:
+        data += 40 * np.exp(-((x - xc)**2 + (y - 63)**2) / 4)
+    image = CCDData(data, error=np.ones_like(data))
+    options = dict(nsigma=5, fwhm=2, background=np.zeros_like(data))
+    fixed = detection.nativedetect(image, **options)
+    calibrated = detection.nativedetect(image, filtered_noise=True, **options)
+
+    def threshold(catalog, x):
+        nearest = np.argmin((catalog["x"] - x)**2 + (catalog["y"] - 63)**2)
+        assert abs(catalog["x"][nearest] - x) < 1
+        return catalog["thresh"][nearest]
+
+    assert threshold(fixed, 63) == threshold(fixed, 191) == 5
+    assert threshold(calibrated, 191) > 3 * threshold(calibrated, 63)
+
+
+@pytest.mark.parametrize("mode, dimensions", [("psf", 2), ("gaussian", 1)])
+def test_pipeline_redetects_original_image_after_estimating_psf(monkeypatch, mode, dimensions):
+    from prometheus import allfit, getpsf, run, synth
+
+    image = synth.tutorial_star_field()
+    events = []
+    original_detect, original_getpsf, original_fit = detection.detect, getpsf.getpsf, allfit.fit
+
+    def record_detection(frame, *args, **kwargs):
+        np.testing.assert_array_equal(frame.data, image.data)
+        kernel = kwargs["kernel"]
+        events.append(("detect", kwargs["nsigma"], None if kernel is None else kernel.ndim))
+        return original_detect(frame, *args, **kwargs)
+
+    def record_psf(*args, **kwargs):
+        events.append(("getpsf",))
+        return original_getpsf(*args, **kwargs)
+
+    def record_fit(*args, **kwargs):
+        events.append(("fit",))
+        return original_fit(*args, **kwargs)
+
+    monkeypatch.setattr(detection, "detect", record_detection)
+    monkeypatch.setattr(getpsf, "getpsf", record_psf)
+    monkeypatch.setattr(allfit, "fit", record_fit)
+    catalog, _, _, _ = run(image, ndetsigma=2.7, npsfpix=15, psfrobust=True, psf_detection=mode)
+
+    assert len(catalog) > 180
+    assert events == [("detect", 3.0, None), ("getpsf",), ("detect", 2.7, dimensions), ("fit",)]
