@@ -17,17 +17,11 @@ from astropy.table import Table
 import astropy.units as u
 from scipy.optimize import curve_fit, least_squares
 from scipy.interpolate import interp1d
-from dlnpyutils import utils as dln, bindata
 import copy
 import logging
 import time
-import matplotlib
 from .ccddata import BoundingBox,CCDData
 from .sky import nativesky, _require_sep
-import matplotlib.pyplot as plt
-from matplotlib.patches import Ellipse
-from photutils.detection import DAOStarFinder,IRAFStarFinder
-from skimage.feature import peak_local_max
     
 # A bunch of the Gaussian2D and Moffat2D code comes from astropy's modeling module
 # https://docs.astropy.org/en/stable/_modules/astropy/modeling/functional_models.html
@@ -101,6 +95,9 @@ def plotobj(image,objects):
 
 
     # plot background-subtracted image
+    import matplotlib.pyplot as plt
+    from matplotlib.patches import Ellipse
+
     fig, ax = plt.subplots()
     m, s = np.mean(image.data), np.std(image.data)
     im = ax.imshow(image.data, interpolation='nearest', cmap='gray',
@@ -244,13 +241,16 @@ def daodetect(image,nsigma=1.5,fwhm=3.0):
 
     """
 
+    from photutils.detection import DAOStarFinder
+
     threshold = np.median(image.error)*nsigma
-    daofind = DAOStarFinder(fwhm=fwhm, threshold=threshold, sky=0.0)  
+    daofind = DAOStarFinder(fwhm=fwhm, threshold=threshold)
     objects = daofind(image.data-image.sky, mask=image.mask)
-    # homogenize the columns
-    objects['xcentroid'].name = 'x'
-    objects['ycentroid'].name = 'y'
-    
+    if objects is not None:
+        for axis in ('x', 'y'):
+            name = f'{axis}_centroid' if f'{axis}_centroid' in objects.colnames else f'{axis}centroid'
+            objects.rename_column(name, axis)
+
     return objects
     
 def irafdetect(image,nsigma=1.5,fwhm=3.0):
@@ -277,12 +277,15 @@ def irafdetect(image,nsigma=1.5,fwhm=3.0):
     objects = irafdetect(image)
 
     """
+    from photutils.detection import IRAFStarFinder
+
     threshold = np.median(image.error)*nsigma        
-    iraffind = IRAFStarFinder(fwhm=fwhm, threshold=threshold, sky=0.0)
+    iraffind = IRAFStarFinder(fwhm=fwhm, threshold=threshold)
     objects = iraffind(image.data-image.sky, mask=image.mask)
-    # homogenize the columns
-    objects['xcentroid'].name = 'x'
-    objects['ycentroid'].name = 'y'
+    if objects is not None:
+        for axis in ('x', 'y'):
+            name = f'{axis}_centroid' if f'{axis}_centroid' in objects.colnames else f'{axis}centroid'
+            objects.rename_column(name, axis)
 
     return objects
 
@@ -314,6 +317,8 @@ def peaks(image,nsigma=1.5,thresh=None):
     # Comparison between image_max and im to find the coordinates of local maxima
     data = image.data-image.sky
     err = image.error
+    from skimage.feature import peak_local_max
+
     coordinates = peak_local_max(data, threshold_abs=thresh, min_distance=3)
     xind = coordinates[:,1]
     yind = coordinates[:,0]    

@@ -7,6 +7,9 @@ import abc
 
 from astropy.table import Column
 import numpy as np
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
 
 __all__ = ['DAOGroup', 'DBSCANGroup', 'GroupStarsBase']
 
@@ -82,10 +85,6 @@ class DAOGroup(GroupStarsBase):
     Assuming the psf fwhm to be known, ``crit_separation`` may be set to
     k*fwhm, for some positive real k.
 
-    See Also
-    --------
-    photutils.detection.DAOStarFinder
-
     References
     ----------
     [1] Stetson, Astronomical Society of the Pacific, Publications,
@@ -118,34 +117,42 @@ class DAOGroup(GroupStarsBase):
         if 'id' not in cstarlist.colnames:
             cstarlist.add_column(Column(name='id',
                                         data=np.arange(len(cstarlist)) + 1))
-        cstarlist.add_column(Column(name='group_id',
-                                    data=np.zeros(len(cstarlist),
-                                                  dtype=int)))
-
         if not np.array_equal(cstarlist['id'], np.arange(len(cstarlist)) + 1):
             raise ValueError('id colum must be an integer-valued ' +
                              'sequence starting from 1. ' +
                              'Got {}'.format(cstarlist['id']))
 
-        n = 1
-        while (cstarlist['group_id'] == 0).sum() > 0:
-            init_star = cstarlist[np.where(cstarlist['group_id'] == 0)[0][0]]
-            index = self.find_group(init_star,
-                                    cstarlist[cstarlist['group_id'] == 0])
-            cstarlist['group_id'][index-1] = n
-            k = 1
-            K = len(index)
-            while k < K:
-                init_star = cstarlist[cstarlist['id'] == index[k]]
-                tmp_index = self.find_group(
-                    init_star, cstarlist[cstarlist['group_id'] == 0])
-                if len(tmp_index) > 0:
-                    cstarlist['group_id'][tmp_index-1] = n
-                    index = np.append(index, tmp_index)
-                    K = len(index)
-                k += 1
-            n += 1
+        coordinates = np.column_stack([
+            np.ma.asarray(cstarlist[name], dtype=float).filled(np.nan)
+            for name in ('x_0', 'y_0')
+        ])
+        valid = np.flatnonzero(np.isfinite(coordinates).all(axis=1))
+        labels = np.arange(len(cstarlist), dtype=int)
+        radius = self.crit_separation
 
+        if len(valid) > 1 and radius > 0:
+            if np.isinf(radius):
+                labels[valid] = valid[0]
+            else:
+                positions = coordinates[valid]
+                pairs = cKDTree(positions).query_pairs(
+                    np.nextafter(radius, np.inf), output_type='ndarray'
+                )
+                offsets = positions[pairs[:, 0]] - positions[pairs[:, 1]]
+                # The tree includes pairs on the boundary. DAOGroup uses a strict cutoff.
+                left, right = pairs[np.hypot(offsets[:, 0], offsets[:, 1]) < radius].T
+                graph = csr_matrix(
+                    (np.ones(len(left), dtype=bool), (left, right)),
+                    shape=(len(valid), len(valid)),
+                )
+                count, components = connected_components(graph, directed=False)
+                first = np.full(count, len(cstarlist), dtype=int)
+                np.minimum.at(first, components, valid)
+                labels[valid] = first[components]
+
+        # Number groups by their first input row, as in the original DAOGroup.
+        _, group_ids = np.unique(labels, return_inverse=True)
+        cstarlist.add_column(Column(group_ids + 1, name='group_id'))
         return cstarlist
 
     def find_group(self, star, starlist):

@@ -11,13 +11,6 @@ dependencies = [
   "numpy",
   "astropy>=4.0",
   "scipy",
-  "dlnpyutils",
-  "matplotlib",
-  "pandas",
-  "extension_helpers",
-  "photutils",
-  "scikit-image",
-  "dill",
 ]
 requires-python = ">=3.9"
 #requires-python = ">=3.11"
@@ -39,6 +32,9 @@ classifiers = [
 
 [project.optional-dependencies]
 sep = ["sep"]
+photutils = ["photutils"]
+plot = ["matplotlib"]
+legacy = ["dlnpyutils", "pandas", "dill", "matplotlib", "scikit-image"]
 test = ["pytest", "pytest-astropy"]
 gui = ["PyQt5"]
 cli = [

@@ -7,15 +7,15 @@
 __authors__ = 'David Nidever <dnidever@montana.edu?'
 __version__ = '20210908'  # yyyymmdd
 
+from math import ceil, floor
 import sys
 import time
 import numpy as np
 from astropy.nddata import CCDData as CCD,StdDevUncertainty
 from astropy.wcs import WCS
 from astropy.io import fits
-from photutils.aperture import BoundingBox as BBox
+from astropy.stats import mad_std
 from copy import deepcopy
-from dlnpyutils import utils as dln
 from . import sky as psky
 
 if np.__version__ >= '2.0':
@@ -126,7 +126,7 @@ class CCDData(CCD):
         an empty `collections.OrderedDict` is created.
         Default is ``None``.
 
-    bbox : BBox, optional
+    bbox : BoundingBox, optional
         Bounding Box of the image.
 
     gain : float, optional
@@ -684,32 +684,41 @@ class CCDData(CCD):
     def mad(self):
         """ Calculate the MAD of the image data.  Uses only unmasked data."""
         if self.mask is not None:
-            return dln.mad(self.data[~self.mask])
+            return mad_std(self.data[~self.mask], ignore_nan=True)
         else:        
-            return dln.mad(self.data)
+            return mad_std(self.data, ignore_nan=True)
 
     def bin(self,binsize,tot=False):
         """ Bin the data in place."""
         if type(binsize) is int:
             binsize = [binsize,binsize]
-        nbinpix = binsize[0]*binsize[1]
+        by, bx = binsize
+        ny, nx = self.shape[0] // by, self.shape[1] // bx
+
+        def rebin(array, *, tot):
+            blocks = array[:ny * by, :nx * bx].reshape(ny, by, nx, bx)
+            if tot:
+                return blocks.sum(axis=3).sum(axis=1)
+            return blocks.mean(axis=3).mean(axis=1)
+
+        nbinpix = by * bx
         # If error does NOT exist yet and not summing, then make it
         # otherwise we cannot use poisson statistics after averaging
         if (hasattr(self,'_error') is False or self._error is None) and tot==False:
             e = self.error   # calculated error behind the scenes
-        self.data = dln.rebin(self.data,binsize=binsize,tot=tot)            
+        self.data = rebin(self.data, tot=tot)
         if self._error is not None:
-            binerror = dln.rebin(self._error**2,binsize=binsize,tot=True)
+            binerror = rebin(self._error**2, tot=True)
             if tot==False:
                 binerror /= nbinpix**2
             binerror = np.sqrt(binerror)
             self._error = binerror
         if self.mask is not None:
-            newmask = dln.rebin(self.mask.astype(int),binsize=binsize,tot=True)
+            newmask = rebin(self.mask.astype(int), tot=True)
             newmask = (newmask > 0.5*nbinpix)
             self.mask = newmask
         if self._sky is not None:
-            self._sky = dln.rebin(self._sky,binsize=binsize,tot=tot)
+            self._sky = rebin(self._sky, tot=tot)
         # Update header
         self.header['NAXIS1'] = self.data.shape[1]
         self.header['NAXIS2'] = self.data.shape[0]
@@ -1079,12 +1088,101 @@ class CCDData(CCD):
         return image
 
     
-class BoundingBox(BBox):
+class BoundingBox:
+    """Integer pixel bounds with exclusive upper limits."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, ixmin, ixmax, iymin, iymax):
+        bounds = (ixmin, ixmax, iymin, iymax)
+        if not all(isinstance(value, (int, np.integer)) for value in bounds):
+            raise TypeError("ixmin, ixmax, iymin, and iymax must all be integers")
+        if ixmin > ixmax or iymin > iymax:
+            raise ValueError("Lower bounds must be less than or equal to upper bounds")
+        self.ixmin, self.ixmax, self.iymin, self.iymax = bounds
 
-        # Initialize with the parent...
-        super().__init__(*args, **kwargs)
+    @classmethod
+    def from_float(cls, xmin, xmax, ymin, ymax):
+        """Enclose a rectangle in pixels whose centers have integer coordinates."""
+        return cls(floor(xmin + 0.5), ceil(xmax + 0.5),
+                   floor(ymin + 0.5), ceil(ymax + 0.5))
+
+    def __repr__(self):
+        return (f"{type(self).__name__}(ixmin={self.ixmin}, ixmax={self.ixmax}, "
+                f"iymin={self.iymin}, iymax={self.iymax})")
+
+    def __eq__(self, other):
+        if not isinstance(other, BoundingBox):
+            return NotImplemented
+        return self.data == other.data
+
+    def __or__(self, other):
+        return self.union(other)
+
+    def __and__(self, other):
+        return self.intersection(other)
+
+    @property
+    def shape(self):
+        return self.iymax - self.iymin, self.ixmax - self.ixmin
+
+    @property
+    def center(self):
+        xmin, xmax, ymin, ymax = self.extent
+        return (ymin + ymax) / 2, (xmin + xmax) / 2
+
+    @property
+    def extent(self):
+        return (self.ixmin - 0.5, self.ixmax - 0.5,
+                self.iymin - 0.5, self.iymax - 0.5)
+
+    def union(self, other):
+        if not isinstance(other, BoundingBox):
+            raise TypeError("Expected a BoundingBox")
+        return BoundingBox(min(self.ixmin, other.ixmin), max(self.ixmax, other.ixmax),
+                           min(self.iymin, other.iymin), max(self.iymax, other.iymax))
+
+    def intersection(self, other):
+        if not isinstance(other, BoundingBox):
+            raise TypeError("Expected a BoundingBox")
+        xmin, xmax = max(self.ixmin, other.ixmin), min(self.ixmax, other.ixmax)
+        ymin, ymax = max(self.iymin, other.iymin), min(self.iymax, other.iymax)
+        if xmin > xmax or ymin > ymax:
+            return None
+        return BoundingBox(xmin, xmax, ymin, ymax)
+
+    def get_overlap_slices(self, shape):
+        """Return the overlapping slices in the image and in the box."""
+        if len(shape) != 2:
+            raise ValueError("input shape must have 2 elements")
+        ny, nx = shape
+        if self.ixmin >= nx or self.iymin >= ny or self.ixmax <= 0 or self.iymax <= 0:
+            return None, None
+        overlap = self.intersection(BoundingBox(0, nx, 0, ny))
+        relative = BoundingBox(overlap.ixmin - self.ixmin, overlap.ixmax - self.ixmin,
+                               overlap.iymin - self.iymin, overlap.iymax - self.iymin)
+        return overlap.slices, relative.slices
+
+    def as_artist(self, **kwargs):
+        from matplotlib.patches import Rectangle
+
+        ny, nx = self.shape
+        xmin, _, ymin, _ = self.extent
+        return Rectangle((xmin, ymin), nx, ny, **kwargs)
+
+    def plot(self, ax=None, origin=(0, 0), **kwargs):
+        if ax is None:
+            from matplotlib import pyplot as plt
+
+            ax = plt.gca()
+        artist = self.as_artist(**kwargs)
+        x, y = artist.get_xy()
+        artist.set_xy((x - origin[0], y - origin[1]))
+        return ax.add_patch(artist)
+
+    def to_aperture(self):
+        from photutils.aperture import RectangularAperture
+
+        ny, nx = self.shape
+        return RectangularAperture(self.center[::-1], w=nx, h=ny)
 
     @property
     def xrange(self):

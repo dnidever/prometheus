@@ -20,16 +20,13 @@ from scipy.optimize import curve_fit, least_squares
 from scipy.interpolate import interp1d
 from scipy import sparse
 #from astropy.nddata import CCDData as CCD,StdDevUncertainty
-from dlnpyutils import utils as dln, bindata
 import copy
 import logging
 import time
-import matplotlib
 from astropy.stats import sigma_clipped_stats
 from . import leastsquares as lsq
 from . import groupfit,utils
 from .ccddata import CCDData,BoundingBox
-from photutils.psf.groupstars import DAOGroup
 
 
 def galfit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minpercdiff=0.5,
@@ -104,7 +101,7 @@ def galfit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,min
 
     
     # Star index
-    starindex = dln.create_index(np.array(cat['group_id']))        
+    starindex = utils.create_index(np.array(cat['group_id']))
     groups = starindex['value']
     ngroups = len(groups)
     if verbose:

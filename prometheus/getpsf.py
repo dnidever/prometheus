@@ -13,6 +13,7 @@ import sys
 import numpy as np
 import warnings
 from astropy.io import fits
+from astropy.stats import mad_std
 from astropy.table import Table
 import astropy.units as u
 from scipy.optimize import curve_fit, least_squares, line_search
@@ -20,12 +21,10 @@ from scipy.interpolate import interp1d,interp2d
 from scipy.interpolate import RectBivariateSpline
 from scipy.ndimage import map_coordinates
 #from astropy.nddata import CCDData,StdDevUncertainty
-from dlnpyutils import utils as dln, bindata, ladfit, coords
 from scipy.spatial import cKDTree
 import copy
 import logging
 import time
-import matplotlib
 from . import leastsquares as lsq,models,utils
 from . import groupfit_cpp
 from .ccddata import CCDData
@@ -195,7 +194,7 @@ def mkempirical(cube,order=0,coords=None,shape=None,rect=False,lookup=False):
         bad = ~np.isfinite(med)
         if np.sum(bad)>0:
             med[bad] = np.nanmedian(med)
-        sig = dln.mad(cube,axis=2)
+        sig = mad_std(cube, axis=2, ignore_nan=True)
         bad = ~np.isfinite(sig)
         if np.sum(bad)>0:
             sig[bad] = np.nanmedian(sig)
@@ -314,6 +313,8 @@ def findpsfnei(allcat,psfcat,npix):
     indall = np.unique(indall)
 
     # Make sure none of them are our psf stars
+    from dlnpyutils import coords
+
     ind1,ind2,dist = coords.xmatch(allcat['x'][indall],allcat['y'][indall],psfcat['x'],psfcat['y'],5)
     # Remove any matches
     if len(ind1)>0:
@@ -736,7 +737,7 @@ class PSFFitter(object):
         # Do our own line search with three points and a quadratic fit.
         f1 = obj_func(start_point+0.5*search_gradient)
         f2 = obj_func(start_point+search_gradient)
-        alpha = dln.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
+        alpha = utils.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
         alpha = np.minimum(np.maximum(alpha,0.0),1.0)  # 0<alpha<1
         if ~np.isfinite(alpha):
             alpha = 1.0
@@ -1266,7 +1267,7 @@ def getpsf(psf,image,cat,fitradius=None,lookup=False,lorder=0,method='qr',subnei
             if not np.any(finite):
                 break
             medrms = np.median(rms[finite])
-            sigrms = dln.mad(rms[finite])
+            sigrms = mad_std(rms[finite])
             gd = np.flatnonzero(finite & (rms <= medrms + 3*sigrms))
             nrejstar = len(psfcat)-len(gd)
             if verbose:

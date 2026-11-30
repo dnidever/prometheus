@@ -17,14 +17,11 @@ from astropy.table import Table
 import astropy.units as u
 from scipy.optimize import curve_fit, least_squares, line_search, root_scalar
 from scipy.interpolate import interp1d
-from skimage import measure
-from dlnpyutils import utils as dln, bindata, ladfit, coords
 from scipy.interpolate import RectBivariateSpline
 from scipy.special import gamma, gammaincinv, gammainc
 import copy
 import logging
 import time
-import matplotlib
 from . import getpsf, utils
 from .ccddata import BoundingBox,CCDData
 from . import leastsquares as lsq
@@ -91,6 +88,9 @@ def contourfwhm(im):
     fwhm = contourfwhm(im)
 
     """
+    from dlnpyutils import coords
+    from skimage import measure
+
     # get contour at half max and then get average radius
     ny,nx = im.shape
     xcen = nx//2
@@ -155,6 +155,8 @@ def imfwhm(im):
     bestind = ind[np.argmin(rsi[ind])]
     # fit a robust line to the neighboring points
     gd, = np.where(np.abs(rsi-bestr) < 1.0)
+    from dlnpyutils import ladfit
+
     coef,absdev = ladfit.ladfit(rsi[gd],fsi[gd])
     # where does the line cross y=0.5
     bestr2 = (0.5-coef[0])/coef[1]
@@ -2901,7 +2903,7 @@ class PSFBase:
         # Do our own line search with three points and a quadratic fit.
         f1 = obj_func(start_point+0.5*search_gradient)
         f2 = obj_func(start_point+search_gradient)
-        alpha = dln.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
+        alpha = utils.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
         #print('models alpha=',alpha)
         if ~np.isfinite(alpha):
             alpha = 1.0
@@ -3416,9 +3418,9 @@ class PSFBase:
             f = RectBivariateSpline(yim[:,0],xim[0,:],flux/amp)
             im2 = np.zeros((npix,npix),float)+np.nan
             xcover = (x>=bbox.ixmin-xcen) & (x<=bbox.ixmax-1-xcen)
-            xmin,xmax = dln.minmax(np.where(xcover)[0])
+            xmin, xmax = np.flatnonzero(xcover)[[0, -1]]
             ycover = (y>=bbox.iymin-ycen) & (y<=bbox.iymax-1-ycen)
-            ymin,ymax = dln.minmax(np.where(ycover)[0])            
+            ymin, ymax = np.flatnonzero(ycover)[[0, -1]]
             im2[ymin:ymax+1,xmin:xmax+1] = f(y[ycover],x[xcover],grid=True)
             # Get model
             model = self(pars=[1.0,0.0,0.0],bbox=[[-nhpix,nhpix+1],[-nhpix,nhpix+1]])

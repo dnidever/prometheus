@@ -57,10 +57,53 @@ and sets a long interval between background updates.
    :dedent: 4
 
 :func:`~prometheus.groupfit.fit` solves for both stars simultaneously.
-:func:`~prometheus.allfit.fit` with ``method="sequential"`` updates the shared
-residual after each star and revisits both stars on subsequent sweeps. In
+:func:`~prometheus.allfit.fit` with ``method="sequential"`` uses one shared residual for the entire catalog and updates it after each star and revisits both stars on subsequent sweeps. It solves
+amplitude directly by weighted least squares at each trial centroid. Trial
+centroid steps are limited to one pixel per axis and accepted when they improve
+the local weighted fit. Set ``centroid_steps`` to allow multiple corrections
+per visit, for example ``centroid_steps=3``. The solver recomputes the search
+direction after an accepted correction and reduces the local step limit if
+the observed improvement is less than a quarter of the predicted
+improvement. The centroid stays within the initial fitting circle. The
+solver updates the shared residual once per visit. It estimates
+formal errors per star from the local fitting pixels, holding neighboring
+stars and the sky fixed. These errors omit uncertainty from blended neighbors.
+For supported analytic PSFs, C++ builds each star's fitting and footprint
+pixel lists and updates a full-frame residual directly. Stars that use any
+of the same pixels see each other's updates through the residual. The
+native call also refreshes the sky and computes the formal uncertainties
+and fit statistics. Empirical PSFs and analytic models with lookup
+corrections use the Python solver. The sequential
+solver defaults to a maximum of 30 sweeps. After each sweep it uses the
+unmasked pixels inside each star's fitting radius to estimate the remaining
+change in its fitted parameters. By default, stars pause when the projected
+amplitude correction is below the larger of 0.5% or 0.1 times the local
+amplitude uncertainty, and each fitted coordinate would move by at most
+0.005 pixel. Paused stars stay fixed by default. Set ``reactivate=True`` to
+check whether changes from the sky or neighbors would move their fit past
+these limits and resume fitting if needed. Model subtraction uses the full
+PSF footprint. Set ``nofreeze=True`` to keep revisiting every star. The ``niter`` column records the last sweep that visited
+each star. In
 both cases the source list comes from detection. A one-source fit can
 leave another peak in the residual.
+
+With ``skyfit=True``, each star gets a separate sky correction from the
+median of unmasked residual pixels in an annulus centered on its input
+position. The inner radius is the larger of the fitting radius and two
+PSF FWHM, and the annulus is one FWHM wide. Annuli with fewer than 12
+usable pixels use the spatial sky alone. Offsets are computed at
+initialization and refreshed alongside the spatial background every
+``reskyiter`` sweeps. The catalog's ``sky`` column includes each offset.
+The sky image contains the spatial map, and ``skyfit=False`` uses that map
+alone in the fits.
+
+Sequential fits use ``sky_tolerance=0.1`` by default to pause sky refreshes
+once both the spatial map and the local offsets stabilize. Two consecutive
+refreshes must pass. The check compares sky maps by region and uses a
+conservative bound on the change in each star's fitted parameters from
+its sky pixels. The threshold is in units of the noise or formal parameter
+uncertainty. A substantial cumulative stellar model change can restart sky
+estimation. Set ``sky_tolerance=None`` to use the fixed refresh cadence.
 
 .. figure:: ../_static/tutorial/crowded-field.png
    :width: 100%

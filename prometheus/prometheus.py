@@ -16,7 +16,6 @@ from astropy.io import fits
 from astropy.table import Table,vstack
 import logging
 import time
-from dlnpyutils import utils as dln
 from . import detection, aperture, models, getpsf, allfit, utils
 from .ccddata import CCDData
 from .sky import sepsky
@@ -134,7 +133,7 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
     
     # Set up the logger
     if timestamp and verbose:
-        logger = dln.basiclogger()
+        logger = utils.basiclogger()
         logger.handlers[0].setFormatter(logging.Formatter("%(asctime)s [%(levelname)-5.5s]  %(message)s"))
         logger.handlers[0].setStream(sys.stdout)
         builtins.logger = logger   # make it available globally across all modules

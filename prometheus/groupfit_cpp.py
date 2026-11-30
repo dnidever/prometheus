@@ -2,6 +2,8 @@
 
 from functools import lru_cache
 
+import numpy as np
+
 from . import models
 
 try:
@@ -15,6 +17,12 @@ try:
     from ._models_cpp import sequential_sweep
 except ImportError:
     sequential_sweep = None
+
+
+try:
+    from ._models_cpp import sequential_fit
+except ImportError:
+    sequential_fit = None
 
 
 @lru_cache(maxsize=1)
@@ -60,4 +68,22 @@ def sweep(fitter, order, fit_pixels, residual, weights, bounds):
         fitter.x, fitter.y, fitter.invindexlist, fit_pixels, order, fitter.pars,
         residual, weights, fitter.freepars, *bounds, psf_type, psf.params,
         psf.radius, 4 if psf.binned is True else 1,
+    )
+
+def supports_sequential_fit(psf):
+    return (sequential_fit is not None and type(psf) in _psf_types()
+            and not psf.haslookup and not psf.verbose)
+
+
+def fit_sequential(fitter, order, bounds, maxiter, tolerance, reskyiter, nofreeze,
+                   centroid_steps, sky_radii, reactivate, sky_tolerance):
+    """Build image pixel lists and fit an analytic PSF in one native call."""
+    psf = fitter.psf
+    image = fitter.image
+    mask = np.empty(0, dtype=bool) if image.mask is None else image.mask
+    return sequential_fit(
+        image.data, mask, image.error, order, fitter.pars, fitter.freepars,
+        *bounds, _psf_types()[type(psf)], psf.params, psf.radius, psf.npix // 2,
+        fitter.fitradius, 4 if psf.binned is True else 1, maxiter, tolerance,
+        reskyiter, nofreeze, centroid_steps, *sky_radii, reactivate, sky_tolerance or 0.0,
     )

@@ -14,12 +14,12 @@ import mmap
 import numpy as np
 import warnings
 from astropy.io import fits
+from astropy.stats import mad_std
 from astropy.table import Table
 import logging
 import time
 from datetime import datetime
 from scipy.spatial import cKDTree
-from dlnpyutils import utils as dln,ladfit
 from . import detection, models, getpsf, allfit, leastsquares as lsq
 from .ccddata import CCDData
 from . import __version__ as version
@@ -32,6 +32,44 @@ except ImportError:
 # Ignore these warnings, it's a bug
 warnings.filterwarnings("ignore", message="numpy.dtype size changed")
 warnings.filterwarnings("ignore", message="numpy.ufunc size changed")
+
+def create_index(values):
+    """Index equal values by inclusive ranges into their sorted row indices."""
+    if not len(values):
+        raise ValueError("arr has no elements")
+    order = np.argsort(values)
+    sorted_values = np.asarray(values)[order]
+    first = np.r_[0, np.flatnonzero(sorted_values[1:] != sorted_values[:-1]) + 1]
+    stop = np.r_[first[1:], len(order)]
+    return dict(index=order, value=sorted_values[first], num=stop - first,
+                lo=first, hi=stop - 1)
+
+
+def quadratic_bisector(x, y):
+    """Return the location of the vertex of the least-squares parabola."""
+    if len(x) < 3:
+        return None
+    xc = x - np.mean(x)
+    x2 = x**2 - np.mean(x**2)
+    yc = y - np.mean(y)
+    xx, xq, qq = xc @ xc, xc @ x2, x2 @ x2
+    xy, qy = xc @ yc, x2 @ yc
+    quadratic = qy * xx - xy * xq
+    if xx * qq == xq**2 or quadratic == 0:
+        return np.nan
+    return -(xy * qq - qy * xq) / (2 * quadratic)
+
+
+def basiclogger():
+    """Set up the console logger used by the CLI and pipeline."""
+    logger = logging.getLogger("log")
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)-2s %(message)s"))
+        logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    return logger
+
 
 def getprintfunc(inplogger=None):
     """ Allows you to modify print() locally with a logger."""
@@ -86,7 +124,7 @@ def poly2dfit(x,y,data,maxiter=2):
     xdata = [x[gd],y[gd]]
     initpars = np.zeros(4,float)
     med = np.median(data[gd])
-    sig = dln.mad(data[gd])
+    sig = mad_std(data[gd], ignore_nan=True)
     gd, = np.where( (np.abs(data-med)<3*sig) & np.isfinite(data))
     initpars[0] = med
     xdata = [x[gd],y[gd]]

@@ -2,7 +2,6 @@ import os
 import errno
 import numpy as np
 import time
-from dlnpyutils import utils as dln, robust, coords
 from astropy.coordinates import SkyCoord
 from astropy.io import fits
 from astropy.wcs import WCS
@@ -10,7 +9,7 @@ from astropy.time import Time
 from astropy.table import Table,vstack,hstack
 from scipy import optimize
 import astropy.units as u
-from . import groupfit, allfit, models, groupfit_cpp, leastsquares as lsq
+from . import groupfit, allfit, models, groupfit_cpp, leastsquares as lsq, utils
 from .ccddata import CCDData
 
 try:
@@ -133,6 +132,8 @@ def makemastertab(images,dcr=1.0,mindet=2):
         # 2nd and later catalog, need to crossmatch
         else:
             # Cross-match
+            from dlnpyutils import coords
+
             ind1,ind2,dist = coords.xmatch(obj['ra'],obj['dec'],
                                            tab1['ra'],tab1['dec'],dcr,unique=True)
             # Some matches
@@ -151,7 +152,7 @@ def makemastertab(images,dcr=1.0,mindet=2):
                 obj = vstack((obj,newobj))
 
     # Get mean ra, dec and flux from the measurements
-    measindex = dln.create_index(meas['objid'])
+    measindex = utils.create_index(meas['objid'])
     obj['flux'] = 0.0
     for i in range(len(measindex['value'])):
         objid = measindex['value'][i]
@@ -255,7 +256,7 @@ def initialize_catalogs(iminfo,mastertab):
             meascount += nisin
 
     # Create object index into measurement table
-    oindex = dln.create_index(meastab['objindex'])
+    oindex = utils.create_index(meastab['objindex'])
     objindex = nobj*[[]]  # initialize index with empty list for each object
     for i in range(len(oindex['value'])):
         ind = oindex['index'][oindex['lo'][i]:oindex['hi'][i]+1]
@@ -620,6 +621,8 @@ def update_object(objtab,meastab,objindex,refepoch,fitpm=False,minfitpm=10,minde
         if fitpm and len(ra)>minfitpm and (np.max(jd)-np.min(jd)>mindeltat):
             # Perform linear fit
             # USE ROBUST WEIGHTED LINEAR FIT
+            from dlnpyutils import robust
+
             racoef = robust.linefit(jd,ra)
             deccoef = robust.linefit(jd,dec)
             # Get coordinate at the reference epoch
@@ -948,6 +951,8 @@ def forced(files,mastertab=None,fitpm=True,refepoch=None,maxiter=50,verbose=True
     obj,meas = forced(files)
 
     """
+
+    from dlnpyutils import utils as dln
 
     t0 = time.time()
     

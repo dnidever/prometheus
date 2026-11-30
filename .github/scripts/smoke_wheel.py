@@ -1,6 +1,7 @@
 """Exercise the installed extension outside the source tree."""
 
 from importlib.metadata import version
+import sys
 
 import numpy as np
 
@@ -23,3 +24,6 @@ assert len(catalog) == 1
 np.testing.assert_allclose([catalog["x"][0], catalog["y"][0]], [17.3, 19.7], atol=0.15)
 measured = aperture.aperphot(image, catalog)
 assert np.isfinite(measured["fluxerr_auto"][0]) and measured["flux_auto"][0] > 0
+
+for optional in ("photutils", "matplotlib", "skimage", "pandas", "dill", "dlnpyutils"):
+    assert optional not in sys.modules, f"Native photometry imported {optional}"

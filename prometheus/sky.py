@@ -9,7 +9,6 @@ __version__ = '20210913'  # yyyymmdd
 
 import numpy as np
 from astropy.stats import SigmaClip
-from photutils.background import Background2D, MedianBackground, MADStdBackgroundRMS
 
 try:
     from ._models_cpp import estimate_background
@@ -72,6 +71,8 @@ def photutilsky(image, box_size=(50,50), filter_size=(3,3)):
 
     sigma_clip = SigmaClip(sigma=3.)
     bkg_estimator = MedianBackground()
+    from photutils.background import Background2D, MedianBackground, MADStdBackgroundRMS
+
     bkg = Background2D(image.data, box_size, mask=image.mask, filter_size=filter_size,
                        sigma_clip=sigma_clip)
     return bkg.background

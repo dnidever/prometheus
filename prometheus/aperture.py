@@ -17,14 +17,10 @@ from astropy.table import Table
 import astropy.units as u
 from scipy.optimize import curve_fit, least_squares
 from scipy.interpolate import interp1d
-from dlnpyutils import utils as dln, bindata
-from photutils.aperture import aperture_photometry, CircularAperture, CircularAnnulus
 import copy
 import logging
 import time
-import matplotlib
 from .ccddata import BoundingBox,CCDData
-from matplotlib.patches import Ellipse
 from .sky import _require_sep
 
 def circaperphot(im,positions,rap=[5.0],rbin=None,rbout=None):
@@ -55,6 +51,8 @@ def circaperphot(im,positions,rap=[5.0],rbin=None,rbout=None):
     phot = circaperphot(im)
 
     """
+
+    from photutils.aperture import aperture_photometry, CircularAperture, CircularAnnulus
 
     # Positions is a catalog
     if type(positions) is not list and type(positions) is not tuple:    

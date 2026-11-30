@@ -17,11 +17,9 @@ from astropy.table import Table
 import astropy.units as u
 from scipy.optimize import curve_fit, least_squares
 from scipy.interpolate import interp1d
-from dlnpyutils import utils as dln, bindata
 import copy
 import logging
 import time
-import matplotlib
 from astropy.nddata import CCDData as CCD,StdDevUncertainty
 from .ccddata import CCDData
 from . import models
@@ -35,9 +33,9 @@ def makecat(nstars=1000,ampr=[100.0,1e5],xr=[50.0,950.0],yr=[50.0,950.0]):
     dt = np.dtype([('id',int),('x',float),('y',float),('amp',float)])
     cat = np.zeros(nstars,dtype=dt)
     for i in range(nstars):
-        amp = dln.scale(np.random.rand(1)[0],[0.0,1.0],ampr)
-        xcen = dln.scale(np.random.rand(1)[0],[0.0,1.0],xr)
-        ycen = dln.scale(np.random.rand(1)[0],[0.0,1.0],yr)
+        amp = ampr[0] + np.random.random() * (ampr[1] - ampr[0])
+        xcen = xr[0] + np.random.random() * (xr[1] - xr[0])
+        ycen = yr[0] + np.random.random() * (yr[1] - yr[0])
         cat['id'][i] = i+1
         cat['x'][i] = xcen
         cat['y'][i] = ycen

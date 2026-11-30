@@ -950,6 +950,11 @@ py::tuple collapse_psf_stack(const MeasurementArray& cube, bool median_only) {
 
 }  // namespace
 
+FloatImage estimate_sequential_background(const FloatImage& data, const Mask& mask,
+                                          py::ssize_t bx, py::ssize_t by) {
+    return background(data, mask, bx, by);
+}
+
 void bind_extraction(py::module_& module) {
     module.def("estimate_background", &background);
     module.def("collapse_psf_stack", &collapse_psf_stack);

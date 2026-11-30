@@ -20,13 +20,10 @@ from scipy.optimize import curve_fit, least_squares, line_search
 from scipy.interpolate import interp1d
 from scipy import sparse
 #from astropy.nddata import CCDData,StdDevUncertainty
-from dlnpyutils import utils as dln, bindata
 import copy
 import logging
 import time
-import matplotlib
-from photutils.aperture import CircularAnnulus
-from astropy.stats import sigma_clipped_stats
+from astropy.stats import mad_std, sigma_clipped_stats
 from . import leastsquares as lsq,utils
 from .ccddata import CCDData,BoundingBox
 from . import groupfit_cpp
@@ -37,7 +34,7 @@ from .sky import _native_background, _require_sep
     
 class GroupFitter(object):
 
-    def __init__(self,psf,image,cat,fitradius=None,verbose=False):
+    def __init__(self,psf,image,cat,fitradius=None,verbose=False, *, initialize_sky=True, initialize_geometry=True):
         # Save the input values
         self.verbose = verbose
         self.psf = psf
@@ -80,6 +77,9 @@ class GroupFitter(object):
         self.freezepars = np.zeros(self.nstars*3+1,bool)
         self.pixused = None   # initialize pixused
         
+        if not initialize_geometry:
+            return
+
         # Get xdata, ydata
         bboxdata0 = []
         xlist0 = []
@@ -166,17 +166,16 @@ class GroupFitter(object):
         invindexlist = []
         xlist = []
         ylist = []
-        pixim = np.zeros(image.shape,bool)        
-        for i in range(self.nstars):
-            fx,fy = fxlist[i],fylist[i]
-            # which of these are contained within the final, unique
-            # list of fitted pixels (X,Y)?
-            pixim[fy,fx] = True
-            used, = np.where(pixim[y,x]==True)
+        for fx, fy in zip(fxlist, fylist):
+            # Full footprints are in row-major order. Probe the sorted list
+            # of fitted pixels only at the indices inside each footprint.
+            pixels = np.ravel_multi_index((fy, fx), image.shape)
+            matches = np.searchsorted(uind1, pixels)
+            inside = matches < ntotpix
+            used = matches[inside][uind1[matches[inside]] == pixels[inside]]
             invindexlist.append(used)
             xlist.append(x[used])
             ylist.append(y[used])
-            pixim[fy,fx] = False  # reset
         self.invindexlist = invindexlist
         self.xlist = xlist
         self.ylist = ylist
@@ -193,8 +192,9 @@ class GroupFitter(object):
         self.bbox = BoundingBox(np.min(x),np.max(x)+1,np.min(y),np.max(y)+1)
         #self.bboxdata = bboxdata
 
-        # Create initial sky image
-        self.sky()
+        # Create initial sky image for the Python solver.
+        if initialize_sky:
+            self.sky()
 
         
     @property
@@ -255,20 +255,25 @@ class GroupFitter(object):
                 ).back()
             # Calculate sky value for each star
             #  use center position
-            self.starsky[:] = self.skyim[np.round(self.starycen).astype(int),np.round(self.starxcen).astype(int)]
+            # A subpixel centroid near an edge can round outside the image.
+            x = np.clip(np.rint(self.starxcen).astype(int), 0, self.nx - 1)
+            y = np.clip(np.rint(self.starycen).astype(int), 0, self.ny - 1)
+            self.starsky[:] = self.skyim[y, x]
         # Annulus aperture
         elif method=='annulus':
             if rin is None:
                 rin = self.psf.fwhm()*1.5
             if rout is None:
                 rout = self.psf.fwhm()*2.5
+            from photutils.aperture import CircularAnnulus
+
             positions = list(zip(self.starxcen,self.starycen))
             annulus = CircularAnnulus(positions,r_in=rin,r_out=rout)
             for i in range(self.nstars):
                 annulus_mask = annulus[i].to_mask(method='center')
                 annulus_data = annulus_mask.multiply(resid,fill_value=np.nan)
                 data = annulus_data[(annulus_mask.data>0) & np.isfinite(annulus_data)]
-                mean_sigclip, median_sigclip, _ = sigma_clipped_stats(data,stdfunc=dln.mad)
+                mean_sigclip, median_sigclip, _ = sigma_clipped_stats(data,stdfunc=mad_std)
                 self.starsky[i] = mean_sigclip
             if hasattr(self,'skyim') is False:
                 self.skyim = np.zeros(self.image.shape,float)
@@ -622,7 +627,7 @@ class GroupFitter(object):
             costs = [np.sum((flux - trial)**2 * wt) for trial in (m, midpoint, end)]
         else:
             costs = groupfit_cpp.line_search_costs(flux, wt, m, midpoint, end)
-        alpha = dln.quadratic_bisector(np.array([0.0, 0.5, 1.0]), np.asarray(costs))
+        alpha = utils.quadratic_bisector(np.array([0.0, 0.5, 1.0]), np.asarray(costs))
         alpha = np.clip(alpha, 0.0, 1.0)
         if not np.isfinite(alpha):
             alpha = 1.0
@@ -984,7 +989,7 @@ def fit(psf,image,cat,method='qr',fitradius=None,recenter=True,maxiter=10,minper
     return outcat, model, gf.skyim
 
 
-def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False):
+def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False, sky_offsets=None, statistics=None):
     """Build a fitted catalog and stellar model from the final parameters."""
     image, psf, nstars = gf.image, gf.psf, gf.nstars
     # Check that all starniter are set properly
@@ -993,7 +998,8 @@ def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False):
     gf.starniter[gf.starniter==0] = gf.niter
     
     # Make final model
-    gf.unfreeze()
+    if statistics is None:
+        gf.unfreeze()
     model = CCDData(gf.modelim,bbox=image.bbox,unit=image.unit)
         
     # Estimate uncertainties
@@ -1026,7 +1032,8 @@ def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False):
     outcat['x_error'] = perror[1::3]
     outcat['y'] = pars[2::3]
     outcat['y_error'] = perror[2::3]
-    outcat['sky'] = gf.starsky + pars[-1]
+    sky_offsets = np.broadcast_to(pars[-1] if sky_offsets is None else sky_offsets, (nstars,))
+    outcat['sky'] = gf.starsky + sky_offsets
     outcat['flux'] = outcat['amp']*psf.flux()
     outcat['flux_error'] = outcat['amp_error']*psf.flux()    
     outcat['mag'] = -2.5*np.log10(np.maximum(outcat['flux'],1e-10))+25.0
@@ -1034,7 +1041,11 @@ def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False):
     outcat['niter'] = gf.starniter  # what iteration it converged on
     outcat = Table(outcat)
 
-    # Relculate chi-squared and RMS of fit
+    if statistics is not None:
+        outcat["chisq"], outcat["rms"] = statistics
+        return outcat, model
+
+    # Recalculate chi-squared and RMS of fit
     for i in range(nstars):
         xlist = gf.xlist0[i]
         ylist = gf.ylist0[i]
@@ -1042,7 +1053,7 @@ def _fit_results(gf, cat, *, perror=None, full_residual=False, verbose=False):
         err = image.error[ylist,xlist]
         xdata = (xlist,ylist)
         if full_residual:
-            residual = flux - gf.skyim[ylist, xlist] - pars[-1] - model.data[ylist, xlist]
+            residual = flux - gf.skyim[ylist, xlist] - sky_offsets[i] - model.data[ylist, xlist]
         else:
             model1 = psf(xlist,ylist,pars=[outcat['amp'][i],outcat['x'][i],outcat['y'][i]])
             residual = flux - outcat['sky'][i] - model1.ravel()

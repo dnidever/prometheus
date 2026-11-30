@@ -12,7 +12,7 @@ from prometheus import prometheus as pm,utils,models
 from astropy.io import fits
 from astropy.table import Table
 from argparse import ArgumentParser
-from dlnpyutils import utils as dln
+import gzip
 from datetime import datetime
 import subprocess
 import traceback
@@ -20,6 +20,10 @@ try:
     import __builtin__ as builtins # Python 2
 except ImportError:
     import builtins # Python 3
+
+def first_arg(value):
+    return value[0] if isinstance(value, list) and value else value
+
 
 # Main command-line program
 if __name__ == "__main__":
@@ -49,18 +53,18 @@ if __name__ == "__main__":
     
     t0 = time.time()
     files = args.files
-    psftype = dln.first_el(args.psf)
+    psftype = first_arg(args.psf)
     iterdet = args.iterdet
-    ndetsigma = dln.first_el(args.ndetsigma)
-    snrthresh = dln.first_el(args.snrthresh)
+    ndetsigma = first_arg(args.ndetsigma)
+    snrthresh = first_arg(args.snrthresh)
     psfsubnei = args.psfsubnei
     psffitradius = args.psffitradius
     fitradius = args.fitradius    
-    npsfpix = dln.first_el(args.npsfpix)
+    npsfpix = first_arg(args.npsfpix)
     binned = args.binned
     lookup = args.lookup
-    lorder = dln.first_el(args.lorder)
-    psftrim = dln.first_el(args.psftrim)
+    lorder = first_arg(args.lorder)
+    psftrim = first_arg(args.psftrim)
     if psftrim=='':
         psftrim = None
     else:
@@ -68,14 +72,14 @@ if __name__ == "__main__":
     norecenter = args.norecenter
     reject = args.reject
     apcorr = args.apcorr
-    inpoutfile = dln.first_el(args.outfile)
-    outdir = dln.first_el(args.outdir)
+    inpoutfile = first_arg(args.outfile)
+    outdir = first_arg(args.outdir)
     if outdir == '':
         outdir = None
     else:
         if os.path.exists(outdir) is False:
             os.mkdir(outdir)
-    inlist = dln.first_el(args.list)
+    inlist = first_arg(args.list)
     verbose = args.verbose
     timestamp = args.timestamp    
 
@@ -86,7 +90,7 @@ if __name__ == "__main__":
     
     # Timestamp requested, set up logger
     if timestamp and verbose:
-        logger = dln.basiclogger()
+        logger = utils.basiclogger()
         logger.handlers[0].setFormatter(logging.Formatter("%(asctime)s [%(levelname)-5.5s]  %(message)s"))
         logger.handlers[0].setStream(sys.stdout)
         builtins.logger = logger   # make it available globally across all modules
@@ -98,7 +102,9 @@ if __name__ == "__main__":
             raise ValueError(files[0]+' NOT FOUND')
         # Read in the list
         listfile = files[0]
-        files = dln.readlines(listfile)
+        opener = gzip.open if listfile.endswith(".gz") else open
+        with opener(listfile, "rt") as stream:
+            files = stream.read().splitlines()
         # If the filenames are relative, add the list directory
         listdir = os.path.dirname(listfile)
         if listdir != '':

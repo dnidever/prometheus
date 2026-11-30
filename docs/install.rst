@@ -23,6 +23,24 @@ For the optional SEP backend, install the extra:
 
     python -m pip install "theprometheus[sep]"
 
+The native pipeline runs independently of Photutils. Install the
+``photutils`` extra if you use the Photutils DAO or IRAF detectors,
+``photutilsky``, or the legacy ``circaperphot`` routine.
+
+.. code-block:: bash
+
+    python -m pip install "theprometheus[photutils]"
+
+The default installation requires NumPy, SciPy, and Astropy.
+Install the ``plot`` extra for package plotting helpers. The ``legacy`` extra
+provides the libraries used by multi-exposure forced photometry, PSF-neighbor
+subtraction, empirical PSF contour measurements, and the local-maximum finder.
+
+.. code-block:: bash
+
+    python -m pip install "theprometheus[plot]"
+    python -m pip install "theprometheus[legacy]"
+
 .. _install-from-source:
 
 Building from source

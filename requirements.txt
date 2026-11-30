@@ -1,9 +1,3 @@
-photutils
-scikit-image
-dlnpyutils
-scipy
-astropy
-matplotlib
 numpy
-dill
-pandas
+scipy
+astropy>=4.0

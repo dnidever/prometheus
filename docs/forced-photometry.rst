@@ -2,7 +2,8 @@ Forced photometry across exposures
 ==================================
 
 Use :func:`~prometheus.forced.forced` to measure a common list of sources
-across multiple exposures. Each input FITS image needs a WCS and a
+across multiple exposures. This workflow uses the ``legacy`` extra described
+in :doc:`install`. Each input FITS image needs a WCS and a
 ``DATE-OBS`` header.
 
 First run :doc:`command-line` on each image to generate the companion
