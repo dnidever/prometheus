@@ -105,3 +105,53 @@ to 0.1 mas. The affine mode uses the full WCS for points outside the
 local half-pixel range or whose affine checks fail. The polynomial mode
 uses the full WCS outside the fitted domain or if the detector model
 fails validation. Final coordinates use the full WCS in all modes.
+
+Joint detection for the master catalog
+--------------------------------------
+
+To find stars that fall below the detection threshold in individual
+exposures, use the joint detector with the original FITS files and their
+companion catalogs and PSFs.
+
+.. code-block:: python
+
+    from prometheus.forced import forced, joint_master
+
+    master = joint_master(files, threshold=5, samples_per_fwhm=3)
+    sources, measurements = forced(files, mastertab=master)
+
+You can also pass ``master_method="joint"`` and
+``master_options={"threshold": 5}`` to ``forced``. The catalog-only method
+is the default. The joint detector starts with repeat detections in the
+companion catalogs and subtracts their recorded models from each visit.
+For a master list built entirely from joint peaks, search the original
+exposures with their sky backgrounds removed. This mode skips catalog
+seeding and stellar-model subtraction.
+
+.. code-block:: python
+
+    master = joint_master(files, use_catalog_seeds=False, threshold=5)
+
+The public call returns the master catalog. Its joint significance and
+visit-coverage planes are temporary search products.
+
+The search samples a common tangent-plane sky grid, with three samples per the narrowest
+PSF FWHM by default. It interpolates the PSF-weighted signal and inverse
+variance separately from each visit. It refines candidate peaks and
+checks their significance directly on the native pixels. The output
+includes ``joint_snr`` and ``detection_filter`` for new candidates.
+Catalog seeds have an undefined joint significance.
+
+The algorithm assumes a steady source within a filter and combines each
+filter independently. Input fluxes in a given filter should be on a
+common scale. If they differ, supply ``flux_scales`` in input order.
+Each scale is the expected flux in that image's units for a source of
+unit common-scale flux. The default uses one for every image. Candidates
+must have usable pixels in at least two visits by default. This detection
+pass uses a fixed sky position and can lose sensitivity to motion across
+the visit span.
+
+Search planes are temporary memory-mapped files, with one filter processed
+at a time. Set ``scratch_dir`` to place them on a particular disk. For a
+wide mosaic, pass overlapping fields separately and merge their master
+catalogs before fitting.

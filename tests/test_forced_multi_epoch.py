@@ -213,3 +213,29 @@ def test_centroid_weighting_uses_visit_precision_for_proper_motion():
             np.testing.assert_allclose(recovered, motion, atol=0.02)
         else:
             np.testing.assert_allclose(recovered, motion + [20., -12.], atol=0.02)
+
+
+def test_joint_master_recovers_source_absent_from_single_visit_catalogs(tmp_path):
+    files, _, epoch, _, truth, *_ = make_mock_exposures(tmp_path)
+    faint = truth[0].spherical_offsets_by(5.7 * u.arcsec, 1.2 * u.arcsec)
+    for file in files:
+        companion = file.with_name(file.stem + '_prometheus.fits')
+        psf = models.read(str(companion), 4)
+        with fits.open(file, mode='update', memmap=False) as image:
+            x, y = WCS(image[0].header).world_to_pixel(faint)
+            stars = Table({'x': [float(x)], 'y': [float(y)], 'amp': [17.], 'sky': [0.]})
+            psf.add(image[0].data, stars, nocopy=True)
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    master = forced.joint_master(files, verbose=False, scratch_dir=scratch)
+    positions = SkyCoord(master['ra'], master['dec'], unit='deg')
+    match = np.argmin(positions.separation(faint))
+    assert positions[match].separation(faint).arcsec < .15
+    assert master['joint_snr'][match] >= 5
+    assert master['nmeas'][match] == len(files)
+    assert not any(scratch.iterdir())
+
+    objects, _ = forced.forced(files, refepoch=epoch, maxiter=2, verbose=False,
+                               master_method='joint', scratch_dir=scratch)
+    assert len(objects) == len(master)
+    np.testing.assert_allclose(objects['joint_snr'], master['joint_snr'], equal_nan=True)

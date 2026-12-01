@@ -159,6 +159,17 @@ def makemastertab(images,dcr=1.0,mindet=2):
     return master
 
 
+def joint_master(files, *, verbose=True, **options):
+    """Detect a master catalog on native pixels from FITS files and companion PSFs.
+
+    See the forced-photometry guide for detection options and flux calibration.
+    """
+    from ._joint_detection import build_master
+
+    images = getimageinfo([os.fspath(file) for file in files], verbose=verbose)
+    return build_master(images, makemastertab, **options)
+
+
 def initialize_catalogs(iminfo,mastertab,verbose=True):
     """
     Initialize the object and measurement array.
@@ -1027,7 +1038,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            verbose=True, *, minfitpm=3, mindeltat=365.25,
            position_tolerance=0.001, flux_tolerance=0.001, scratch_dir=None,
            ram_budget_mib=256, projection_mode='exact', projection_tolerance_mas=0.1,
-           astrometry_weighting='centroid'):
+           astrometry_weighting='centroid', master_method='catalog', master_options=None):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1040,6 +1051,9 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     Exposures that do not fit spill to temporary files under scratch_dir
     (the system temporary directory by default). Use zero to always spill.
     The budget excludes catalogs and the working arrays for the active exposure.
+
+    Use master_method='joint' to add native-pixel joint detections when no
+    master catalog is supplied. Pass detection settings in master_options.
 
     The astrometric fit uses per-visit centroid covariance by default.
     Set astrometry_weighting='snr' to use flux S/N weighting.
@@ -1064,10 +1078,21 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     iminfo = getimageinfo([os.fspath(file) for file in files], verbose=verbose)
     if not iminfo:
         raise ValueError('No images with companion Prometheus files to process')
+    if master_method not in ('catalog', 'joint'):
+        raise ValueError('master_method must be catalog or joint')
     if mastertab is None:
-        mastertab = makemastertab(iminfo)
+        options = dict(master_options or {})
+        if master_method == 'joint':
+            from ._joint_detection import build_master
+
+            options.setdefault('scratch_dir', scratch_dir)
+            mastertab = build_master(iminfo, makemastertab, **options)
+        else:
+            mastertab = makemastertab(iminfo, **options)
     elif isinstance(mastertab, (str, os.PathLike)):
         mastertab = Table.read(mastertab)
+    if len(mastertab) == 0:
+        raise ValueError('No sources in the master catalog')
     mastertab = mastertab.copy()
     mastertab.rename_columns(mastertab.colnames, [name.lower() for name in mastertab.colnames])
     if not {'ra', 'dec'}.issubset(mastertab.colnames):
