@@ -215,7 +215,12 @@ def test_centroid_weighting_uses_visit_precision_for_proper_motion():
             np.testing.assert_allclose(recovered, motion + [20., -12.], atol=0.02)
 
 
-def test_joint_master_recovers_source_absent_from_single_visit_catalogs(tmp_path):
+@pytest.mark.parametrize("options, amplitude, tolerance",
+                         [({"measure_shapes": True}, 30., .25),
+                          ({"refine": True, "measure_shapes": True}, 17., .15)],
+                         ids=["default", "refined"])
+def test_joint_master_recovers_source_absent_from_single_visit_catalogs(
+        tmp_path, options, amplitude, tolerance):
     files, _, epoch, _, truth, *_ = make_mock_exposures(tmp_path)
     faint = truth[0].spherical_offsets_by(5.7 * u.arcsec, 1.2 * u.arcsec)
     for file in files:
@@ -223,19 +228,125 @@ def test_joint_master_recovers_source_absent_from_single_visit_catalogs(tmp_path
         psf = models.read(str(companion), 4)
         with fits.open(file, mode='update', memmap=False) as image:
             x, y = WCS(image[0].header).world_to_pixel(faint)
-            stars = Table({'x': [float(x)], 'y': [float(y)], 'amp': [17.], 'sky': [0.]})
+            stars = Table({'x': [float(x)], 'y': [float(y)], 'amp': [amplitude], 'sky': [0.]})
             psf.add(image[0].data, stars, nocopy=True)
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
-    master = forced.joint_master(files, verbose=False, scratch_dir=scratch)
+    master = forced.joint_master(files, verbose=False, scratch_dir=scratch, **options)
     positions = SkyCoord(master['ra'], master['dec'], unit='deg')
     match = np.argmin(positions.separation(faint))
-    assert positions[match].separation(faint).arcsec < .15
+    assert positions[match].separation(faint).arcsec < tolerance
     assert master['joint_snr'][match] >= 5
     assert master['nmeas'][match] == len(files)
+    assert master['joint_fwhm_major'].unit == u.arcsec
+    assert master['joint_pa'].unit == u.deg
+    assert master['joint_fwhm_major'][match] >= master['joint_fwhm_minor'][match] > 0
+    assert np.all(np.isnan(master['joint_fwhm_major'][~np.isfinite(master['joint_snr'])]))
     assert not any(scratch.iterdir())
 
     objects, _ = forced.forced(files, refepoch=epoch, maxiter=2, verbose=False,
-                               master_method='joint', scratch_dir=scratch)
+                               master_method='joint', scratch_dir=scratch, master_options=options)
     assert len(objects) == len(master)
     np.testing.assert_allclose(objects['joint_snr'], master['joint_snr'], equal_nan=True)
+
+
+@pytest.mark.parametrize('psf_mode', ['analytic', 'binned', 'empirical', 'fine'])
+def test_joint_native_scores_match_python(tmp_path, monkeypatch, psf_mode):
+    from prometheus import _joint_detection as joint
+
+    if joint.joint_pixel_scores is None:
+        pytest.skip('C++ joint scoring is unavailable')
+    files, *_ = make_mock_exposures(tmp_path)
+    info = forced.getimageinfo([str(files[0])], verbose=False)[0]
+    psf = info['psf']
+    iy, ix = np.mgrid[-8:9, -8:9]
+    correction = .08 * (ix + .6) * np.exp(-(ix**2 + iy**2) / 7)
+    if psf_mode == 'binned':
+        psf.binned = True
+    elif psf_mode == 'empirical':
+        stamp = psf(ix, iy, [1., 0., 0.]) + correction
+        info['psf'] = models.PSFEmpirical(np.maximum(stamp, 0.), korder=1)
+    elif psf_mode == 'fine':
+        fy, fx = np.mgrid[-6:7, -6:7] * .5
+        fine = .05 * (fy + fx + .5) * np.exp(-(fx**2 + fy**2) / 4)
+        psf.lookup = models.CoreLookup(correction, fine, 1.5, 3.)
+    assert groupfit_cpp.native_psf(info['psf'], allow_bilinear=True) is not None
+    info['joint_flux_scale'] = 1.3
+    wcs = info['wcs']
+    coordinates = wcs.pixel_to_world([.21, 12.18, 45.73, 88.4, -2.],
+                                    [2.4, 70.93, 43.81, 82.5, 44.])
+    signal, weight = joint._visit_image(info, None, .1)
+    weight[::3, ::2] = 0.
+    monkeypatch.setattr(joint, '_visit_image', lambda *_: (signal, weight))
+    native = joint._native_score([info], coordinates, None, .1)
+    monkeypatch.setattr(joint, 'joint_pixel_scores', None)
+    reference = joint._native_score([info], coordinates, None, .1)
+    np.testing.assert_allclose(native, reference, rtol=1e-11, atol=1e-12)
+
+
+def test_joint_tile_accumulation_matches_scipy():
+    from scipy.ndimage import map_coordinates
+
+    from prometheus import _joint_detection as joint
+
+    if joint.accumulate_joint_tile is None:
+        pytest.skip('C++ joint map accumulation is unavailable')
+    rng = np.random.default_rng(437)
+    numerator = rng.normal(size=(8, 10))
+    information = rng.uniform(size=(8, 10))
+    information[:2, :2] = 0.
+    x = np.array([[0., .3, 4.7, 9., np.nan], [-1., 2., 7.3, 9.01, 8.]])
+    y = np.array([[0., .8, 1.2, 7., 1.], [1., np.inf, 6.1, 1., 7.01]])
+    valid = (x >= 0) & (x <= 9) & (y >= 0) & (y <= 7)
+    index = np.s_[1:3, 2:7]
+    actual = [np.ones((4, 9)), np.ones((4, 9)), np.ones((4, 9), dtype=np.uint32)]
+    expected = [plane.copy() for plane in actual]
+    sampled = map_coordinates(information, [y[valid], x[valid]], order=1, prefilter=False)
+    expected[0][index][valid] += map_coordinates(
+        numerator, [y[valid], x[valid]], order=1, prefilter=False)
+    expected[1][index][valid] += sampled
+    expected[2][index][valid] += sampled > 0
+    joint.accumulate_joint_tile(numerator, information, x, y, *(p[index] for p in actual))
+    np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
+
+
+def test_joint_sampled_projection_matches_distorted_wcs():
+    from astropy.wcs import Sip
+
+    from prometheus import _joint_detection as joint
+
+    grid = WCS(naxis=2)
+    grid.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+    grid.wcs.crval = [359.99, 32.]
+    grid.wcs.crpix = [80., 90.]
+    grid.wcs.cdelt = [-.06 / 3600, .06 / 3600]
+    detector = grid.deepcopy()
+    detector.wcs.ctype = ['RA---TAN-SIP', 'DEC--TAN-SIP']
+    a = np.zeros((4, 4))
+    b = np.zeros_like(a)
+    a[2, 0], b[0, 2] = 2.e-5, -2.e-5
+    a[1, 2] = 4.e-8
+    detector.sip = Sip(a, b, None, None, detector.wcs.crpix)
+    bounds = np.array([[0, 0], [160, 180]])
+    projection = joint._sampled_projection(detector, grid, bounds)
+    assert projection is not None
+    xs, ys = np.arange(2, 159, 5), np.arange(3, 179, 5)
+    x, y = np.meshgrid(xs, ys, indexing='ij')
+    px, py = detector.world_to_pixel(grid.pixel_to_world(x, y))
+    error = np.hypot(px - projection[0](xs, ys), py - projection[1](xs, ys))
+    assert np.max(error) < .001
+
+
+
+def test_joint_peak_shapes_recover_elliptical_gaussian():
+    from prometheus import _joint_detection as joint
+
+    y, x = np.mgrid[-4:5, -4:5]
+    angle = np.deg2rad(27.)
+    major = x * np.sin(angle) + y * np.cos(angle)
+    minor = x * np.cos(angle) - y * np.sin(angle)
+    image = np.exp(-.5 * ((major / 2.5)**2 + (minor / 1.5)**2))
+    planes = (image, np.ones_like(image), np.full_like(image, 2))
+    result = joint._peak_shapes(planes, np.array([[4, 4], [0, 0]]), 2)
+    np.testing.assert_allclose(result[0], [2.5 * 2.354820045, 1.5 * 2.354820045, 27.])
+    assert np.isnan(result[1]).all()

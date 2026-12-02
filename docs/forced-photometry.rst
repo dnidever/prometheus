@@ -132,14 +132,23 @@ seeding and stellar-model subtraction.
 
     master = joint_master(files, use_catalog_seeds=False, threshold=5)
 
+By default, the combined significance map supplies the candidate positions
+and scores. Pass ``refine=True`` to ``joint_master`` (or include it in
+``master_options``) to refine and verify candidate positions on the original
+detector pixels before fitting.
+
+Pass ``measure_shapes=True`` to include the Gaussian-equivalent major and
+minor FWHM in arcseconds and the position angle east of grid north in
+degrees. These diagnostics use the local curvature of the joint
+significance map at the original grid peak. Catalog seeds and peaks
+without a valid curvature estimate have undefined shapes.
+
 The public call returns the master catalog. Its joint significance and
 visit-coverage planes are temporary search products.
 
 The search samples a common tangent-plane sky grid, with three samples per the narrowest
 PSF FWHM by default. It interpolates the PSF-weighted signal and inverse
-variance separately from each visit. It refines candidate peaks and
-checks their significance directly on the native pixels. The output
-includes ``joint_snr`` and ``detection_filter`` for new candidates.
+variance separately from each visit. The output includes ``joint_snr`` and ``detection_filter`` for new candidates.
 Catalog seeds have an undefined joint significance.
 
 The algorithm assumes a steady source within a filter and combines each
@@ -155,3 +164,11 @@ Search planes are temporary memory-mapped files, with one filter processed
 at a time. Set ``scratch_dir`` to place them on a particular disk. For a
 wide mosaic, pass overlapping fields separately and merge their master
 catalogs before fitting.
+
+The map builder fits two splines from the common grid to detector
+coordinates and checks them against the exact WCS between samples.
+It uses the exact transform for exposures that fail the spline check.
+The compiled accumulator interpolates and combines both statistical
+planes in one pass. Joint scores use the supplied per-pixel errors
+and assume independent detector pixels within each exposure. Correlated
+noise can broaden their null distribution.

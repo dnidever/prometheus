@@ -55,3 +55,11 @@ convergence, astrometry, photometry, and scratch cleanup. Use `--size` to
 increase the exposure dimensions for memory and I/O checks and
 `--scratch-dir` to choose the parent location for temporary files. Use
 `--ram-budget-mib 0` to exercise the memory-mapped path for every exposure.
+
+## Joint detection
+
+Run `python validation/joint_detection.py --output joint-report.json`
+from a source checkout. The script uses independent Gaussian noise with
+the supplied pixel errors and runs the detector on stars plus noise,
+stars alone, and noise alone. Use `--figure joint-validation.pdf` for
+the joint map cutout and score distributions (requires Matplotlib).

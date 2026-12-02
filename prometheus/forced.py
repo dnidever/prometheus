@@ -162,7 +162,9 @@ def makemastertab(images,dcr=1.0,mindet=2):
 def joint_master(files, *, verbose=True, **options):
     """Detect a master catalog on native pixels from FITS files and companion PSFs.
 
-    See the forced-photometry guide for detection options and flux calibration.
+    Set measure_shapes=True to report the FWHM axes and position angle
+    measured at each joint-map peak. See the forced-photometry guide for
+    detection options and flux calibration.
     """
     from ._joint_detection import build_master
 

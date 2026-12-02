@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -2316,6 +2317,179 @@ PixelBox forced_box(double x, double y, double radius, py::ssize_t nx, py::ssize
     };
 }
 
+void accumulate_joint_tile(
+    const DoubleArray& numerator, const DoubleArray& information,
+    const DoubleArray& px, const DoubleArray& pypos,
+    py::array_t<double, 0> sum_numerator, py::array_t<double, 0> sum_information,
+    py::array_t<std::uint32_t, 0> coverage) {
+    const auto same_shape = [](const py::array& a, const py::array& b) {
+        return a.ndim() == 2 && b.ndim() == 2 &&
+               a.shape(0) == b.shape(0) && a.shape(1) == b.shape(1);
+    };
+    if (!same_shape(numerator, information) || !same_shape(px, pypos) ||
+        !same_shape(px, sum_numerator) || !same_shape(px, sum_information) ||
+        !same_shape(px, coverage) || numerator.size() == 0) {
+        throw py::value_error("Invalid joint map accumulation shapes");
+    }
+    const auto nx = numerator.shape(1), ny = numerator.shape(0);
+    const auto x = px.unchecked<2>(), y = pypos.unchecked<2>();
+    const auto* num = numerator.data();
+    const auto* info = information.data();
+    auto sn = sum_numerator.mutable_unchecked<2>();
+    auto si = sum_information.mutable_unchecked<2>();
+    auto count = coverage.mutable_unchecked<2>();
+    py::gil_scoped_release release;
+    for (py::ssize_t row = 0; row < x.shape(0); ++row) {
+        for (py::ssize_t col = 0; col < x.shape(1); ++col) {
+            const double u = x(row, col), v = y(row, col);
+            if (!(u >= 0 && u <= nx - 1 && v >= 0 && v <= ny - 1)) {
+                continue;
+            }
+            const auto left = static_cast<py::ssize_t>(u);
+            const auto top = static_cast<py::ssize_t>(v);
+            const auto right = std::min(left + 1, nx - 1);
+            const auto bottom = std::min(top + 1, ny - 1);
+            const double dx = u - left, dy = v - top;
+            const double tl = (1. - dx) * (1. - dy), tr = dx * (1. - dy);
+            const double bl = (1. - dx) * dy, br = dx * dy;
+            const auto interpolate = [&](const double* map) {
+                return tl * map[top * nx + left] + tr * map[top * nx + right] +
+                       bl * map[bottom * nx + left] + br * map[bottom * nx + right];
+            };
+            const double sampled = interpolate(info);
+            sn(row, col) += interpolate(num);
+            si(row, col) += sampled;
+            count(row, col) += sampled > 0.;
+        }
+    }
+}
+
+DoubleArray joint_pixel_scores(
+    const DoubleArray& signal, const DoubleArray& weights,
+    const DoubleArray& x, const DoubleArray& y,
+    int psf_type, const DoubleArray& shape, double radius, int osamp,
+    double flux, double visit_scale, const DoubleArray& lookup_data,
+    py::ssize_t lookup_image_ny, py::ssize_t lookup_image_nx, double lookup_radius,
+    const DoubleArray& lookup_fine, double core_full, double core_outer) {
+    constexpr std::array<py::ssize_t, 6> shape_sizes{3, 4, 5, 5, 4, 0};
+    if (signal.ndim() != 2 || weights.ndim() != 2 ||
+        signal.shape(0) != weights.shape(0) || signal.shape(1) != weights.shape(1) ||
+        x.ndim() != 1 || y.ndim() != 1 || x.size() != y.size() ||
+        psf_type < 1 || psf_type > 6 || shape.ndim() != 1 ||
+        shape.size() != shape_sizes[psf_type - 1] ||
+        !(radius >= 0) || !std::isfinite(radius) || (osamp != 1 && osamp != 4)) {
+        throw py::value_error("Invalid joint pixel scoring arguments");
+    }
+    const auto lookup = bilinear_psf(lookup_data, lookup_image_ny, lookup_image_nx,
+                                      lookup_radius, psf_type != 6, lookup_fine,
+                                      core_full, core_outer);
+    const auto nx = signal.shape(1), ny = signal.shape(0);
+    DoubleArray scores({py::ssize_t{2}, x.size()});
+    DoubleArray parameters(3 + shape.size());
+    double* star = parameters.mutable_data();
+    star[0] = 1.;
+    std::copy_n(shape.data(), shape.size(), star + 3);
+    const auto* data = signal.data();
+    const auto* weight = weights.data();
+    const auto* px = x.data();
+    const auto* pypos = y.data();
+    auto* numerator = scores.mutable_data();
+    auto* information = numerator + x.size();
+    const auto count = x.size();
+    const double radius2 = radius * radius;
+    const double correction_radius = std::min(radius, lookup.radius);
+    const double correction_radius2 = correction_radius * correction_radius;
+    const bool normalize_lookup = lookup.data && lookup.correction;
+    const double norm = 1. / (osamp * osamp);
+    {
+        const auto score = [&](auto parse, auto evaluate) {
+            for (py::ssize_t j = 0; j < count; ++j) {
+                const double xc = px[j], yc = pypos[j];
+                numerator[j] = information[j] = 0.;
+                if (!(xc >= 0 && xc < nx && yc >= 0 && yc < ny)) {
+                    continue;
+                }
+                star[1] = xc;
+                star[2] = yc;
+                const auto profile = parse(parameters);
+                auto xa = static_cast<py::ssize_t>(std::ceil(xc - radius));
+                auto xb = static_cast<py::ssize_t>(std::floor(xc + radius)) + 1;
+                auto ya = static_cast<py::ssize_t>(std::ceil(yc - radius));
+                auto yb = static_cast<py::ssize_t>(std::floor(yc + radius)) + 1;
+                if (!normalize_lookup) {
+                    xa = std::max<py::ssize_t>(0, xa);
+                    ya = std::max<py::ssize_t>(0, ya);
+                    xb = std::min(nx, xb);
+                    yb = std::min(ny, yb);
+                }
+                double dot = 0., ivar = 0., flux_delta = 0.;
+                for (auto iy = ya; iy < yb; ++iy) {
+                    for (auto ix = xa; ix < xb; ++ix) {
+                        const double dx = ix - xc, dy = iy - yc;
+                        const double distance2 = dx * dx + dy * dy;
+                        if (distance2 > radius2) {
+                            continue;
+                        }
+                        const bool on_image = ix >= 0 && ix < nx && iy >= 0 && iy < ny;
+                        const auto pixel = iy * nx + ix;
+                        const double w = on_image ? weight[pixel] : 0.;
+                        const bool correct_flux = normalize_lookup && distance2 <= correction_radius2;
+                        if (!(w > 0) && !correct_flux) {
+                            continue;
+                        }
+                        double model = 0.;
+                        for (int sy = 0; sy < osamp; ++sy) {
+                            for (int sx = 0; sx < osamp; ++sx) {
+                                evaluate(ix + (sx + .5) / osamp - .5,
+                                         iy + (sy + .5) / osamp - .5, profile, 0, &model);
+                            }
+                        }
+                        model *= norm;
+                        if (lookup.data) {
+                            const double analytic = model;
+                            lookup.add(ix, iy, star, 0, &model);
+                            if (correct_flux) {
+                                flux_delta += model - analytic;
+                            }
+                        }
+                        if (w > 0) {
+                            const double weighted_model = w * model;
+                            dot += weighted_model * data[pixel];
+                            ivar += weighted_model * model;
+                        }
+                    }
+                }
+                const double scale = visit_scale / (flux + flux_delta);
+                if (ivar > 0 && std::isfinite(scale)) {
+                    numerator[j] = dot * scale;
+                    information[j] = ivar * scale * scale;
+                }
+            }
+        };
+        if (psf_type == 1) {
+            const auto gaussian = parse_gaussian_parameters(parameters);
+            const auto ellipse = ellipse_coefficients(gaussian.xsigma, gaussian.ysigma,
+                                                       gaussian.theta);
+            // The PSF shape is fixed for the entire visit.
+            const auto center = [star](const DoubleArray&) {
+                return std::array<double, 2>{star[1], star[2]};
+            };
+            const auto evaluate = [ellipse](double px, double py, const auto& center,
+                                             int, double* value) {
+                const double dx = px - center[0], dy = py - center[1];
+                *value += std::exp(-.5 * (ellipse.cxx * dx * dx + ellipse.cxy * dx * dy +
+                                            ellipse.cyy * dy * dy));
+            };
+            py::gil_scoped_release release;
+            score(center, evaluate);
+        } else {
+            py::gil_scoped_release release;
+            visit_psf(psf_type, score);
+        }
+    }
+    return scores;
+}
+
 template <class Real, class Parse, class Evaluate>
 bool forced_centroid_step(
     const PixelBox& fit, py::ssize_t nx, const Real* data, const double* weights,
@@ -2828,6 +3002,18 @@ static py::array_t<double> project_forced_coordinates(
 
 PYBIND11_MODULE(_models_cpp, module) {
     bind_extraction(module);
+    module.def("accumulate_joint_tile", &accumulate_joint_tile,
+               py::arg("numerator"), py::arg("information"), py::arg("x"), py::arg("y"),
+               py::arg("sum_numerator").noconvert(), py::arg("sum_information").noconvert(),
+               py::arg("coverage").noconvert());
+    module.def("joint_pixel_scores", &joint_pixel_scores,
+               py::arg("signal"), py::arg("weights"), py::arg("x"), py::arg("y"),
+               py::arg("psf_type"), py::arg("shape"), py::arg("radius"),
+               py::arg("osamp"), py::arg("flux"), py::arg("visit_scale"),
+               py::arg("lookup_data") = DoubleArray(0), py::arg("lookup_image_ny") = 0,
+               py::arg("lookup_image_nx") = 0, py::arg("lookup_radius") = 0.,
+               py::arg("lookup_fine") = DoubleArray(0), py::arg("core_full") = 0.,
+               py::arg("core_outer") = 0.);
     module.def("project_forced_coordinates", &project_forced_coordinates);
     module.def("group_model_jacobian", &group_model_jacobian,
                py::arg("x"), py::arg("y"), py::arg("star_pixels"),

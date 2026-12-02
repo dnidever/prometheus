@@ -39,3 +39,42 @@ astrometric recovery, convergence, and scratch cleanup. Increase image
 dimensions with ``--size`` or select the parent for temporary images and
 residual files with ``--scratch-dir``. Use ``--ram-budget-mib 0`` to
 exercise the memory-mapped path for every exposure.
+
+Joint-detection validation
+--------------------------
+
+.. code-block:: bash
+
+    python validation/joint_detection.py --output joint-report.json
+    python validation/joint_detection.py --figure joint-validation.pdf
+
+The standalone check injects 225 stars into ten shifted and rotated
+visits. Each pixel has an independent Gaussian draw with the standard
+deviation supplied in its error map. Each visit uses the same PSF for
+injection and detection. Images with stars alone and images with noise
+alone are passed through the same joint detector as the full simulation.
+
+At the default threshold of 5, the fixed-seed noise-only map has a
+standard deviation of 0.928 across pixels covered by all ten visits and
+produces zero catalog peaks. The full simulation recovers 163 injections
+within one detector pixel and returns two unmatched peaks.
+
+.. figure:: _static/joint-validation.png
+   :alt: Synthetic joint significance cutout, pixel histogram, and catalog peak counts.
+
+   Joint score and peak statistics for the standalone validation.
+
+In a separate crowded mock derived from a NIRCam F277W catalog, a
+ten-visit simulation with 23,330 injected stars used the same independent
+noise prescription. The noise-only map had a width of 0.888 and no
+detections at the threshold of 5. The full simulation recovered 22,346
+injections. Of its 3,373 unmatched peaks above a score of 15, a
+stars-only run produced a comparable count of 3,367. This control shows
+why a high score alone is insufficient to distinguish a displaced or
+extra peak near a bright star from a separate source.
+
+.. figure:: _static/joint-nircam-gaussian-distributions.png
+   :alt: NIRCam joint score histogram and counts of matched and unmatched catalog peaks.
+
+   Pixel and peak statistics from the crowded NIRCam mock. The unit
+   Gaussian is shown for comparison with the noise-only map.
