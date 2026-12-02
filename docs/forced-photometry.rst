@@ -29,11 +29,22 @@ keeps a residual image per exposure and accumulates centroid corrections
 from each exposure before updating the common sky positions. After the final
 astrometric update it fits fluxes at the adopted positions.
 
-Sources leave the iterative fit after their predicted positions and fluxes
-meet the convergence tolerances for two consecutive sweeps. Their stellar
-models stay in the exposure residuals while the remaining sources are
-fitted. The final flux pass includes every source. Set
-``freeze_converged=False`` to revisit every source on each sweep.
+A source leaves the iterative fit after passing both tests on two consecutive
+sweeps. A sweep that fails either test resets the consecutive count.
+
+- **Position.** The shift at the reference epoch plus the magnitude of the change in proper
+  motion projected over the time to the farthest exposure must be
+  less than ``position_tolerance`` (default 0.001 arcsec, or 1 mas). With
+  proper-motion fitting disabled, only the reference-epoch shift enters
+  this test.
+- **Flux.** In every exposure, the absolute change in fitted PSF amplitude
+  must be at most ``flux_tolerance`` times the largest of the current
+  amplitude, its uncertainty, and 1 count. The default factor is 0.001
+  (0.1%).
+
+Frozen source models remain in the exposure residuals. The final flux pass
+includes every source. Set ``freeze_converged=False`` to revisit every
+source on each sweep.
 
 To allow linear proper motion, use ``fitpm=True`` (the default).
 
