@@ -643,7 +643,7 @@ def _sky_centroid_covariance(wcs, projection, x, y, dec, covariance):
 
 
 def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
-                  minfitpm=3, mindeltat=365.25, weighting="centroid"):
+                  minfitpm=3, mindeltat=365.25, weighting="centroid", active=None):
     """Combine image centroid corrections in the reference sky tangent plane."""
     snr_valid = np.isfinite(meastab['amp_error']) & (meastab['amp_error'] > 0)
     has_covariance = np.zeros(len(meastab), dtype=bool)
@@ -653,6 +653,8 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
     valid = ((meastab['npix'] > 0) & (meastab['amp'] > 0)
              & np.isfinite(meastab['dra']) & np.isfinite(meastab['ddec'])
              & (snr_valid | has_covariance))
+    if active is not None:
+        valid &= active[meastab['objindex']]
     if not np.any(valid):
         return objtab
 
@@ -672,7 +674,9 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
     chisq = np.asarray(meastab['chisq'])
     positions = np.zeros((len(objtab), 2))
     updated = np.zeros(len(objtab), dtype=bool)
-    for i, indices in enumerate(objindex):
+    source_indices = range(len(objindex)) if active is None else np.flatnonzero(active)
+    for i in source_indices:
+        indices = objindex[i]
         indices = np.asarray(indices, dtype=int)
         indices = indices[valid[indices]]
         if not indices.size:
@@ -1040,7 +1044,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            verbose=True, *, minfitpm=3, mindeltat=365.25,
            position_tolerance=0.001, flux_tolerance=0.001, scratch_dir=None,
            ram_budget_mib=256, projection_mode='exact', projection_tolerance_mas=0.1,
-           astrometry_weighting='centroid', master_method='catalog', master_options=None):
+           astrometry_weighting='centroid', master_method='catalog', master_options=None,
+           freeze_converged=True):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1053,6 +1058,11 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     Exposures that do not fit spill to temporary files under scratch_dir
     (the system temporary directory by default). Use zero to always spill.
     The budget excludes catalogs and the working arrays for the active exposure.
+
+    By default, sources leave the iterative fits after two consecutive
+    sweeps within both convergence tolerances. Their models remain in the
+    residual images. A final flux pass visits all sources at their fitted
+    positions. Set freeze_converged=False to keep all sources active.
 
     Use master_method='joint' to add native-pixel joint detections when no
     master catalog is supplied. Pass detection settings in master_options.
@@ -1109,6 +1119,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     span = np.max(np.abs(dates - refepoch.jd)) / 365.25
 
     settled = False
+    frozen = np.zeros(len(objects), dtype=bool)
+    stable_last_sweep = np.zeros(len(objects), dtype=bool)
     with ExitStack() as storage:
         store = _ExposureStore(storage, int(ram_budget_mib * 1024**2), scratch_dir)
         for iteration in range(maxiter + 2):
@@ -1116,33 +1128,52 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
             for i, info in enumerate(iminfo):
                 start = info['startmeas']
                 rows = measurements[start:start + info['nmeas']]
+                selected = None
+                if not final and np.any(frozen):
+                    selected = ~frozen[rows['objindex']]
+                    if not np.any(selected):
+                        continue
+                    if np.all(selected):
+                        selected = None
+                fitted = rows if selected is None else rows[selected]
                 _fit_exposure(info, store, i,
-                              objects[rows['objindex']], rows, refepoch,
+                              objects[fitted['objindex']], fitted, refepoch,
                               recenter=iteration > 0 and not final,
                               projection_mode=projection_mode,
                               projection_tolerance=projection_tolerance_mas,
                               weighting=astrometry_weighting)
+                if selected is not None:
+                    rows[selected] = fitted
             if final:
                 break
             if iteration == 0:
                 continue
 
-            previous = objects.copy()
+            active = ~frozen
+            previous = objects[active]
             update_object(objects, measurements, indices, refepoch, fitpm=fitpm,
-                          minfitpm=minfitpm, mindeltat=mindeltat, weighting=astrometry_weighting)
+                          minfitpm=minfitpm, mindeltat=mindeltat, weighting=astrometry_weighting,
+                          active=active)
+            current = objects[active]
             old = SkyCoord(previous['cenra'], previous['cendec'], unit='deg')
-            new = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
-            motion_change = np.hypot(objects['cenpmra'] - previous['cenpmra'],
-                                     objects['cenpmdec'] - previous['cenpmdec'])
+            new = SkyCoord(current['cenra'], current['cendec'], unit='deg')
+            motion_change = np.hypot(current['cenpmra'] - previous['cenpmra'],
+                                     current['cenpmdec'] - previous['cenpmdec'])
             stable = old.separation(new).arcsec + span * motion_change / 1000
             scale = np.maximum(np.maximum(measurements['amp'], measurements['amp_error']), 1)
             bad = np.abs(measurements['damp']) > flux_tolerance * scale
             flux_unstable = np.zeros(len(objects), dtype=bool)
             flux_unstable[measurements['objindex'][bad]] = True
-            objects['converged'] = ((stable < position_tolerance) & ~flux_unstable
-                                    & np.isfinite(objects['chisq']))
-            objects['niter'] = iteration
-            settled = np.all(objects['converged'] | ~np.isfinite(objects['chisq']))
+            converged = ((stable < position_tolerance) & ~flux_unstable[active]
+                         & np.isfinite(current['chisq']))
+            objects['converged'][active] = converged
+            objects['niter'][active] = iteration
+            if freeze_converged:
+                frozen[active] = converged & stable_last_sweep[active]
+                stable_last_sweep[active] = converged
+                settled = np.all(frozen | ~np.isfinite(objects['chisq']))
+            else:
+                settled = np.all(objects['converged'] | ~np.isfinite(objects['chisq']))
             if verbose:
                 print(f'Sweep {iteration}: {np.count_nonzero(objects["converged"])} '
                       f'of {len(objects)} sources converged')

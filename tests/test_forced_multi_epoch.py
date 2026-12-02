@@ -350,3 +350,30 @@ def test_joint_peak_shapes_recover_elliptical_gaussian():
     result = joint._peak_shapes(planes, np.array([[4, 4], [0, 0]]), 2)
     np.testing.assert_allclose(result[0], [2.5 * 2.354820045, 1.5 * 2.354820045, 27.])
     assert np.isnan(result[1]).all()
+
+
+def test_forced_skips_frozen_sources_until_final_flux_pass(tmp_path, monkeypatch):
+    files, master, epoch, *_ = make_mock_exposures(tmp_path, False)
+    fit_exposure = forced._fit_exposure
+    visits = []
+
+    def track_fit(info, store, index, objects, rows, refepoch, *, recenter, **kwargs):
+        fit_exposure(info, store, index, objects, rows, refepoch, recenter=recenter, **kwargs)
+        if recenter:
+            # Keep one source active to exercise partial visits.
+            rows['damp'][rows['objindex'] == 0] = np.inf
+        if index == 0:
+            visits.append((recenter, len(rows)))
+
+    monkeypatch.setattr(forced, '_fit_exposure', track_fit)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=12)
+    objects, frozen = forced.forced(files, **options)
+    assert any(recenter and 0 < count < len(master) for recenter, count in visits)
+    assert visits[-1] == (False, len(master))
+    assert objects['niter'][0] == options['maxiter']
+    assert min(objects['niter'][1:]) < options['maxiter']
+
+    visits.clear()
+    _, reference = forced.forced(files, freeze_converged=False, **options)
+    assert all(count == len(master) for _, count in visits)
+    np.testing.assert_allclose(frozen['flux'], reference['flux'], rtol=0.003)

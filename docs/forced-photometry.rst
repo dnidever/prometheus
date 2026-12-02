@@ -29,6 +29,12 @@ keeps a residual image per exposure and accumulates centroid corrections
 from each exposure before updating the common sky positions. After the final
 astrometric update it fits fluxes at the adopted positions.
 
+Sources leave the iterative fit after their predicted positions and fluxes
+meet the convergence tolerances for two consecutive sweeps. Their stellar
+models stay in the exposure residuals while the remaining sources are
+fitted. The final flux pass includes every source. Set
+``freeze_converged=False`` to revisit every source on each sweep.
+
 To allow linear proper motion, use ``fitpm=True`` (the default).
 
 .. code-block:: python
@@ -64,6 +70,12 @@ centroid correction. This includes analytic PSFs with bilinear lookup
 corrections and optional fine cores. Astropy applies the supplied WCS, and the shared astrometry
 combines the results from all exposures. Companion PSFs saved with cubic
 interpolation use the Python exposure fitter.
+
+In a synthetic benchmark with 20,000 stars in 20 exposures, freezing reduced
+the shared-position fit from 21 min 25 s to 2 min 54 s and the proper-motion
+fit from 19 min 27 s to 3 min 06 s. Both runs returned all 400,000
+measurements. With proper motion, the median absolute flux error remained
+1.17% and the median per-exposure position error remained 1.25 mas.
 
 Temporary storage
 -----------------
