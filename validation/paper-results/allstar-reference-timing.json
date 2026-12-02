@@ -1,0 +1,206 @@
+[
+  {
+    "family": "gaussian",
+    "lookup": false,
+    "allstar_psf_seconds": 0.17702535400167108,
+    "allstar_fit_seconds": 3.069364944996778,
+    "allstar": {
+      "rows": 23325,
+      "matched": 23324,
+      "evaluated": 23164,
+      "photometric_scale": 0.9995782003537459,
+      "fractional_bias_pct": 0.08115994704114282,
+      "median_abs_flux_error_pct": 2.636667237081336,
+      "abs_flux_error_p90_pct": 9.619275831266119,
+      "centroid_rms_px": 0.09497550046715374
+    },
+    "prometheus_psf_seconds": 0.4042117540084291,
+    "prometheus_fit_seconds": 14.336499867989914,
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 0.9998272207133869,
+      "fractional_bias_pct": 0.06854976539403257,
+      "median_abs_flux_error_pct": 2.5978366393688335,
+      "abs_flux_error_p90_pct": 9.424197101898379,
+      "centroid_rms_px": 0.09300469853586744
+    },
+    "prometheus_profile_parameters": [
+      0.8025353590010307,
+      0.8032322519463436,
+      -0.14179950748649478
+    ]
+  },
+  {
+    "family": "gaussian",
+    "lookup": true,
+    "allstar_psf_seconds": 0.23454308199870866,
+    "allstar_fit_seconds": 4.205963348998921,
+    "allstar": {
+      "rows": 23325,
+      "matched": 23324,
+      "evaluated": 23164,
+      "photometric_scale": 0.9995782003537459,
+      "fractional_bias_pct": 0.0990717555048537,
+      "median_abs_flux_error_pct": 2.639601307697542,
+      "abs_flux_error_p90_pct": 9.619275831266119,
+      "centroid_rms_px": 0.09497171234779077
+    },
+    "prometheus_psf_seconds": 0.8052045200020075,
+    "prometheus_fit_seconds": 27.526066869002534,
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.0007987651783616,
+      "fractional_bias_pct": 0.05619490842436736,
+      "median_abs_flux_error_pct": 2.601019085902867,
+      "abs_flux_error_p90_pct": 9.42444181882892,
+      "centroid_rms_px": 0.09300017446344619
+    },
+    "prometheus_profile_parameters": [
+      0.8025353590010307,
+      0.8032322519463436,
+      -0.14179950748649478
+    ]
+  },
+  {
+    "family": "moffat",
+    "lookup": false,
+    "allstar_psf_seconds": 0.27654186499421485,
+    "allstar_fit_seconds": 7.493249880004441,
+    "allstar": {
+      "rows": 23323,
+      "matched": 23322,
+      "evaluated": 23162,
+      "photometric_scale": 1.1084977124967603,
+      "fractional_bias_pct": -4.241289467562098,
+      "median_abs_flux_error_pct": 5.494674873632732,
+      "abs_flux_error_p90_pct": 13.088165884837643,
+      "centroid_rms_px": 0.1067992457541454
+    },
+    "prometheus_psf_seconds": 0.9347420609992696,
+    "prometheus_fit_seconds": 29.108482356008608,
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.0119020153534526,
+      "fractional_bias_pct": -0.25608338762826977,
+      "median_abs_flux_error_pct": 2.588505950902409,
+      "abs_flux_error_p90_pct": 9.34507703363264,
+      "centroid_rms_px": 0.09431383482046035
+    },
+    "prometheus_profile_parameters": [
+      2.3910185635125427,
+      2.394688013343398,
+      -0.3904024579013117,
+      5.999999999813343
+    ]
+  },
+  {
+    "family": "moffat",
+    "lookup": true,
+    "allstar_psf_seconds": 0.28671693499200046,
+    "allstar_fit_seconds": 8.58952356800728,
+    "allstar": {
+      "rows": 23323,
+      "matched": 23322,
+      "evaluated": 23162,
+      "photometric_scale": 1.0137160180579619,
+      "fractional_bias_pct": -0.9417745183140369,
+      "median_abs_flux_error_pct": 3.1541518669630895,
+      "abs_flux_error_p90_pct": 9.849199709172803,
+      "centroid_rms_px": 0.10086202917601511
+    },
+    "prometheus_psf_seconds": 1.4320601869985694,
+    "prometheus_fit_seconds": 38.66841532698891,
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.000011671089019,
+      "fractional_bias_pct": 0.06302398890145611,
+      "median_abs_flux_error_pct": 2.597009085670776,
+      "abs_flux_error_p90_pct": 9.428840564528485,
+      "centroid_rms_px": 0.09313602041468907
+    },
+    "prometheus_profile_parameters": [
+      2.3910185635125427,
+      2.394688013343398,
+      -0.3904024579013117,
+      5.999999999813343
+    ]
+  },
+  {
+    "family": "penny",
+    "lookup": false,
+    "allstar_psf_seconds": 0.33461854500637855,
+    "allstar_fit_seconds": 3.487631500000134,
+    "allstar": {
+      "rows": 23325,
+      "matched": 23324,
+      "evaluated": 23164,
+      "photometric_scale": 0.9995782003537459,
+      "fractional_bias_pct": 0.08496555827407493,
+      "median_abs_flux_error_pct": 2.638206897334061,
+      "abs_flux_error_p90_pct": 9.62285086326605,
+      "centroid_rms_px": 0.09497434225603399
+    },
+    "prometheus_psf_seconds": 1.31826415201067,
+    "prometheus_fit_seconds": 23.188483467994956,
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 0.9999336714567331,
+      "fractional_bias_pct": 0.06366589125892386,
+      "median_abs_flux_error_pct": 2.5967013230213665,
+      "abs_flux_error_p90_pct": 9.418495853702684,
+      "centroid_rms_px": 0.09301905310999238
+    },
+    "prometheus_profile_parameters": [
+      0.8025940807568233,
+      0.8032919290392566,
+      -0.14223153907322594,
+      0.042505056074054706,
+      0.03335540644525545
+    ]
+  },
+  {
+    "family": "penny",
+    "lookup": true,
+    "allstar_psf_seconds": 0.3328314239915926,
+    "allstar_fit_seconds": 3.3664321770047536,
+    "allstar": {
+      "rows": 23325,
+      "matched": 23324,
+      "evaluated": 23164,
+      "photometric_scale": 0.9995782003537459,
+      "fractional_bias_pct": 0.09883758456320502,
+      "median_abs_flux_error_pct": 2.6391189154416903,
+      "abs_flux_error_p90_pct": 9.62285086326605,
+      "centroid_rms_px": 0.09497118116509999
+    },
+    "prometheus_psf_seconds": 2.0655915690003894,
+    "prometheus_fit_seconds": 43.56791773199802,
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.0008572372703515,
+      "fractional_bias_pct": 0.05448892356247903,
+      "median_abs_flux_error_pct": 2.599300548675343,
+      "abs_flux_error_p90_pct": 9.423696883696627,
+      "centroid_rms_px": 0.09301420375125741
+    },
+    "prometheus_profile_parameters": [
+      0.8025940807568233,
+      0.8032919290392566,
+      -0.14223153907322594,
+      0.042505056074054706,
+      0.03335540644525545
+    ]
+  }
+]

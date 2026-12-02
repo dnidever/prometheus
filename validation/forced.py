@@ -19,7 +19,7 @@ from astropy.wcs import WCS
 from prometheus import forced, models
 
 
-def make_exposures(directory, size, exposures, seed):
+def make_exposures(directory, size, exposures, seed, *, faint_count=0):
     rng = np.random.default_rng(seed)
     epoch = Time('2022-01-01')
     center = SkyCoord(359.9999, 32., unit='deg')
@@ -32,6 +32,8 @@ def make_exposures(directory, size, exposures, seed):
                                        .25 * positions[:, 1] * u.arcsec)
     motions = rng.uniform(-50., 50., (len(truth), 2))
     base_amp = np.exp(rng.uniform(np.log(600.), np.log(5500.), len(truth)))
+    if faint_count:
+        base_amp[-faint_count:] = 12.
     yy, xx = np.ogrid[:size, :size]
     files, truth_amp = [], []
     for i, year in enumerate(np.linspace(-2., 2., exposures)):
@@ -65,7 +67,7 @@ def make_exposures(directory, size, exposures, seed):
         files.append(image)
         detections = Table({'ra': position.ra.deg, 'dec': position.dec.deg,
                             'psfamp': amp, 'psfflux': amp * psf.flux()})
-        fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(detections),
+        fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(detections[:len(detections) - faint_count]),
                       fits.ImageHDU(), fits.ImageHDU(), *psf.tohdu()]).writeto(
                           image.with_name(image.stem + '_prometheus.fits'))
     initial = truth.spherical_offsets_by(

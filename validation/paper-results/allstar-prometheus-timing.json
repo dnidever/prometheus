@@ -1,0 +1,158 @@
+[
+  {
+    "family": "gaussian",
+    "lookup": false,
+    "prometheus_psf_seconds": 0.34468165499856696,
+    "prometheus_fit_seconds": 2.3889533649926307,
+    "phases": {
+      "native_solver": 2.351197541007423,
+      "flux_scale": 3.7794001400470734e-05
+    },
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 0.9998272386459198,
+      "fractional_bias_pct": 0.0685508170401361,
+      "median_abs_flux_error_pct": 2.5978363966639884,
+      "abs_flux_error_p90_pct": 9.424215996204238,
+      "centroid_rms_px": 0.09300341425567486
+    },
+    "prometheus_profile_parameters": [
+      0.8025353590010307,
+      0.8032322519463436,
+      -0.14179950748649478
+    ]
+  },
+  {
+    "family": "gaussian",
+    "lookup": true,
+    "prometheus_psf_seconds": 0.700019379000878,
+    "prometheus_fit_seconds": 3.9058319670002675,
+    "phases": {
+      "native_solver": 3.2755682800052455,
+      "flux_scale": 0.5724108620051993
+    },
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.0007987675906902,
+      "fractional_bias_pct": 0.05619848517435244,
+      "median_abs_flux_error_pct": 2.601004506428739,
+      "abs_flux_error_p90_pct": 9.424396930274614,
+      "centroid_rms_px": 0.09299950211376094
+    },
+    "prometheus_profile_parameters": [
+      0.8025353590010307,
+      0.8032322519463436,
+      -0.14179950748649478
+    ]
+  },
+  {
+    "family": "moffat",
+    "lookup": false,
+    "prometheus_psf_seconds": 0.8231218480068492,
+    "prometheus_fit_seconds": 2.4556666979915462,
+    "phases": {
+      "native_solver": 2.416143241993268,
+      "flux_scale": 3.805500455200672e-05
+    },
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.0119021259301024,
+      "fractional_bias_pct": -0.2561196969345092,
+      "median_abs_flux_error_pct": 2.588497089396413,
+      "abs_flux_error_p90_pct": 9.345099447688174,
+      "centroid_rms_px": 0.0943153880134719
+    },
+    "prometheus_profile_parameters": [
+      2.3910185635125427,
+      2.394688013343398,
+      -0.3904024579013117,
+      5.999999999813343
+    ]
+  },
+  {
+    "family": "moffat",
+    "lookup": true,
+    "prometheus_psf_seconds": 1.0816626890009502,
+    "prometheus_fit_seconds": 4.925251848006155,
+    "phases": {
+      "native_solver": 3.360917978992802,
+      "flux_scale": 1.5282610499998555
+    },
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.000011708693687,
+      "fractional_bias_pct": 0.06301313065963932,
+      "median_abs_flux_error_pct": 2.5970372447334356,
+      "abs_flux_error_p90_pct": 9.428929190980488,
+      "centroid_rms_px": 0.09313485909570661
+    },
+    "prometheus_profile_parameters": [
+      2.3910185635125427,
+      2.394688013343398,
+      -0.3904024579013117,
+      5.999999999813343
+    ]
+  },
+  {
+    "family": "penny",
+    "lookup": false,
+    "prometheus_psf_seconds": 1.1522355990018696,
+    "prometheus_fit_seconds": 2.883828819001792,
+    "phases": {
+      "native_solver": 2.849048033996951,
+      "flux_scale": 3.695199848152697e-05
+    },
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 0.9999336681406423,
+      "fractional_bias_pct": 0.06365930793628127,
+      "median_abs_flux_error_pct": 2.5967407692861766,
+      "abs_flux_error_p90_pct": 9.418497455193185,
+      "centroid_rms_px": 0.0930203087290906
+    },
+    "prometheus_profile_parameters": [
+      0.8025940807568233,
+      0.8032919290392566,
+      -0.14223153907322594,
+      0.042505056074054706,
+      0.03335540644525545
+    ]
+  },
+  {
+    "family": "penny",
+    "lookup": true,
+    "prometheus_psf_seconds": 1.4604184009949677,
+    "prometheus_fit_seconds": 5.065761089004809,
+    "phases": {
+      "native_solver": 3.5756616500002565,
+      "flux_scale": 1.45414346200414
+    },
+    "prometheus": {
+      "rows": 23330,
+      "matched": 23325,
+      "evaluated": 23165,
+      "photometric_scale": 1.0008572082803253,
+      "fractional_bias_pct": 0.05449335908307429,
+      "median_abs_flux_error_pct": 2.599306716822969,
+      "abs_flux_error_p90_pct": 9.423694304947928,
+      "centroid_rms_px": 0.09301519750851024
+    },
+    "prometheus_profile_parameters": [
+      0.8025940807568233,
+      0.8032919290392566,
+      -0.14223153907322594,
+      0.042505056074054706,
+      0.03335540644525545
+    ]
+  }
+]

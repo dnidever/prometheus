@@ -2542,6 +2542,112 @@ PixelBox forced_box(double x, double y, double radius, py::ssize_t nx, py::ssize
     };
 }
 
+// Fractional-phase lookup as in the standalone lanczos package. Interpolate
+// between tabulated phases to retain double-precision weights in the coadd.
+std::array<double, 6> lanczos3_weights(double phase) {
+    constexpr int steps = 8192;
+    static const auto table = [] {
+        std::array<std::array<double, 6>, steps + 1> lut{};
+        const auto sinc = [](double x) {
+            return x == 0. ? 1. : std::sin(kPi * x) / (kPi * x);
+        };
+        for (int i = 0; i <= steps; ++i) {
+            for (int tap = 0; tap < 6; ++tap) {
+                const double x = static_cast<double>(i) / steps - (tap - 2);
+                if (x == 0.) {
+                    lut[i][tap] = 1.;
+                } else if (std::abs(x) < 3. && i != 0 && i != steps) {
+                    lut[i][tap] = sinc(x) * sinc(x / 3.);
+                }
+            }
+        }
+        return lut;
+    }();
+    const double position = phase * steps;
+    const int lower = std::min(static_cast<int>(position), steps - 1);
+    const double fraction = position - lower;
+    std::array<double, 6> weights{};
+    for (int tap = 0; tap < 6; ++tap) {
+        weights[tap] = table[lower][tap] + fraction * (table[lower + 1][tap] - table[lower][tap]);
+    }
+    return weights;
+}
+
+py::tuple resample_lanczos3(const DoubleArray& data, const DoubleArray& variance,
+                           const BoolArray& valid, const DoubleArray& x, const DoubleArray& y) {
+    const auto same_shape = [](const py::array& a, const py::array& b) {
+        return a.ndim() == 2 && b.ndim() == 2 &&
+               a.shape(0) == b.shape(0) && a.shape(1) == b.shape(1);
+    };
+    if (!same_shape(data, variance) || !same_shape(data, valid) ||
+        !same_shape(x, y) || data.size() == 0) {
+        throw py::value_error("Invalid Lanczos-3 resampling shapes");
+    }
+    const auto nx = data.shape(1), ny = data.shape(0);
+    const auto n = x.size();
+    py::array_t<bool> accepted({x.shape(0), x.shape(1)});
+    DoubleArray values(n), noise(n);
+    auto* use = accepted.mutable_data();
+    auto* value_out = values.mutable_data();
+    auto* noise_out = noise.mutable_data();
+    const auto* data_in = data.data();
+    const auto* variance_in = variance.data();
+    const auto* good = valid.data();
+    const auto* px = x.data();
+    const auto* pypos = y.data();
+    py::ssize_t count = 0;
+    constexpr double eps = 1.e-7;
+    const auto snap = [](double p, py::ssize_t limit) {
+        p = std::clamp(p, 0., static_cast<double>(limit - 1));
+        const double nearest = std::round(p);
+        return std::abs(p - nearest) < eps ? nearest : p;
+    };
+    {
+        py::gil_scoped_release release;
+        for (py::ssize_t j = 0; j < n; ++j) {
+            use[j] = false;
+            if (!(px[j] >= -eps && px[j] <= nx - 1 + eps &&
+                  pypos[j] >= -eps && pypos[j] <= ny - 1 + eps)) {
+                continue;
+            }
+            const double u = snap(px[j], nx), v = snap(pypos[j], ny);
+            const auto ix = static_cast<py::ssize_t>(u), iy = static_cast<py::ssize_t>(v);
+            const auto wx = lanczos3_weights(u - ix), wy = lanczos3_weights(v - iy);
+            double full_x = 0., full_y = 0.;
+            for (int tap = 0; tap < 6; ++tap) {
+                full_x += std::abs(wx[tap]);
+                full_y += std::abs(wy[tap]);
+            }
+            double sum = 0., var = 0., support = 0., abs_support = 0.;
+            const auto first_x = std::max<py::ssize_t>(0, 2 - ix);
+            const auto end_x = std::min<py::ssize_t>(6, nx - ix + 2);
+            const auto first_y = std::max<py::ssize_t>(0, 2 - iy);
+            const auto end_y = std::min<py::ssize_t>(6, ny - iy + 2);
+            for (auto dy = first_y; dy < end_y; ++dy) {
+                const auto row = (iy + dy - 2) * nx + ix - 2;
+                for (auto dx = first_x; dx < end_x; ++dx) {
+                    const auto index = row + dx;
+                    if (good[index]) {
+                        const double kernel = wx[dx] * wy[dy];
+                        sum += kernel * data_in[index];
+                        var += kernel * kernel * variance_in[index];
+                        support += kernel;
+                        abs_support += std::abs(kernel);
+                    }
+                }
+            }
+            if (abs_support >= .5 * full_x * full_y && support >= .25 * abs_support) {
+                use[j] = true;
+                value_out[count] = sum / support;
+                noise_out[count] = var / (support * support);
+                ++count;
+            }
+        }
+    }
+    const py::slice used(0, count, 1);
+    return py::make_tuple(accepted, values[used], noise[used]);
+}
+
 void accumulate_joint_tile(
     const DoubleArray& numerator, const DoubleArray& information,
     const DoubleArray& px, const DoubleArray& pypos,
@@ -3227,6 +3333,9 @@ static py::array_t<double> project_forced_coordinates(
 
 PYBIND11_MODULE(_models_cpp, module) {
     bind_extraction(module);
+    module.def("resample_lanczos3", &resample_lanczos3,
+               py::arg("data"), py::arg("variance"), py::arg("valid"),
+               py::arg("x"), py::arg("y"));
     module.def("accumulate_joint_tile", &accumulate_joint_tile,
                py::arg("numerator"), py::arg("information"), py::arg("x"), py::arg("y"),
                py::arg("sum_numerator").noconvert(), py::arg("sum_information").noconvert(),

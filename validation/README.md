@@ -63,3 +63,35 @@ from a source checkout. The script uses independent Gaussian noise with
 the supplied pixel errors and runs the detector on stars plus noise,
 stars alone, and noise alone. Use `--figure joint-validation.pdf` for
 the joint map cutout and score distributions (requires Matplotlib).
+
+## Manuscript benchmarks and figures
+
+Run these commands from the repository root after installing the current
+checkout. Matplotlib is required to generate the figures.
+
+```sh
+python -m validation.make_allstar_fixture benchmark-output/nircam
+python -m validation.allstar_benchmark benchmark-output/nircam \
+    --dao-bin /path/to/daophot/bin --output-dir benchmark-output
+python -m validation.allframe_benchmark --stars 20000 --visits 20 --size 2048 \
+    --repeats 1 --dao-bin /path/to/daophot/bin --output-dir benchmark-output
+python -m validation.paper_figures.close_pair benchmark-output/figures
+python -m validation.paper_figures.joint_recovery benchmark-output/figures
+python -m validation.coadd --figure benchmark-output/figures/coadd.pdf
+```
+
+The NIRCam fixture includes the derived injected positions and fluxes and the
+detector mask, so the generator does not need the original FITS exposure.
+The ALLFRAME driver generates all exposures and saves the DAOPHOT options,
+affine transformations, catalogs and logs alongside its JSON report. The
+default smaller ALLFRAME case uses 225 stars and ten visits. Pass
+`--no-freeze` to run the all-active Prometheus comparison.
+
+The DAOPHOT tools are external dependencies. The reported comparisons used
+a local FITS-capable GNU Fortran build compiled with `-O2 -std=legacy
+-fd-lines-as-comments`. The ALLFRAME build used `RAT=1` and derived each
+visit's fit radius from its fitted PSF. The driver checks the resulting
+radii against the output headers and uses the same radii for Prometheus.
+The `paper-results/` directory contains the original machine-readable
+results. The recorded wall times include fit initialization and output
+handling for each program and exclude PSF construction.

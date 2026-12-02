@@ -40,6 +40,33 @@ dimensions with ``--size`` or select the parent for temporary images and
 residual files with ``--scratch-dir``. Use ``--ram-budget-mib 0`` to
 exercise the memory-mapped path for every exposure.
 
+Science-image stacking validation
+---------------------------------
+
+.. code-block:: bash
+
+    python validation/coadd.py --output coadd-report.json
+    python validation/coadd.py --figure coadd-validation.pdf --save-exposures coadd-mock
+
+The default case injects 121 stars into six rotated and dithered
+192-by-192 exposures with independent Gaussian noise, varying errors, a
+sloping sky, and masked pixels. It runs native source detection on one
+original visit and on both inverse-variance-weighted coadds. Matches are
+one-to-one within 1.5 output or detector pixels, as appropriate.
+
+With the default seed, the single visit recovered 85 stars, the bilinear
+stack recovered 104, and the Lanczos-3 stack recovered 106. The centroid
+RMS was 0.38, 0.26, and 0.25 pixels, respectively. Both stacks had the
+same coverage counts under the sampled and exact WCS transforms.
+Use the optional figure output to inspect the images and recovery by
+brightness. See :doc:`coadd` for stack configuration.
+
+.. figure:: _static/coadd-validation.png
+   :alt: A single synthetic exposure, the Lanczos-3 stack, and recovery curves.
+
+   The image panels show the same sky cutout on a shared intensity scale.
+   The first visit is projected onto the stack grid for display.
+
 Joint-detection validation
 --------------------------
 

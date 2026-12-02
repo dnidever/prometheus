@@ -27,6 +27,7 @@ many of the standard practices in Peter Stetson's DAOPHOT package.
    tutorial/psf
    tutorial/crowded
    forced-photometry
+   coadd
    validation
 
 .. toctree::

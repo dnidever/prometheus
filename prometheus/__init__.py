@@ -1,9 +1,10 @@
 __all__ = ["models","getpsf","synth","groupfit","leastsquares","allfit","multifit",
-           "ccddata","detection","aperture","morphology","sky","prometheus","utils","galfit","forced","load_example"]
+           "ccddata","detection","aperture","morphology","sky","prometheus","utils","galfit","forced","load_example","coadd"]
 __version__ = '1.4.1'
 
 from .ccddata import CCDData
 from .examples import load_example
+from .coadd import coadd
 from prometheus import prometheus as pm
 
 read = CCDData.read
