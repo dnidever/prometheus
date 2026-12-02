@@ -112,6 +112,21 @@ def native_psf(psf, allow_bilinear):
     return 6 if empirical else psf_type, 1 if empirical else osamp, lookup_args
 
 
+def lookup_flux_scale(psf, x, y, analytic_flux):
+    """Batch the flux correction for a native analytic PSF with bilinear lookup."""
+    try:
+        from ._models_cpp import lookup_flux_scale as kernel
+    except ImportError:
+        return None
+    native = native_psf(psf, sequential_bilinear_lookup)
+    if native is None or not native[2] or native[0] == 6:
+        return None
+    psf_type, osamp, lookup_args = native
+    result = kernel(x.ravel(), y.ravel(), analytic_flux, psf_type, psf.params,
+                    psf.radius, osamp, *lookup_args).reshape(x.shape)
+    return result.item() if result.ndim == 0 else result
+
+
 def supports_sequential_fit(psf):
     return sequential_fit is not None and native_psf(psf, sequential_bilinear_lookup) is not None
 

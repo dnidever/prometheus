@@ -3452,7 +3452,12 @@ class PSFBase:
         if not self.haslookup:
             return analytic_flux
 
+        from . import groupfit_cpp
+
         x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+        native = groupfit_cpp.lookup_flux_scale(self, x, y, analytic_flux)
+        if native is not None:
+            return native
         scale = np.full(x.shape, analytic_flux, dtype=float)
         radius = int(np.ceil(min(self.radius, self.lookup.radius)))
         offsets = np.arange(-radius, radius + 2)

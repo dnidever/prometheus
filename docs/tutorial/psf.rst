@@ -66,6 +66,22 @@ the decision in ``PSFBIN``, the width in ``PSFBFWH``, and the estimate's
 source in ``PSFBSRC``. Set ``binned=True`` or ``False`` to choose explicitly.
 The default is ``False``.
 
+For large sequential fits with a fixed Gaussian, Moffat, or Penny PSF,
+the C++ fitter can integrate the analytic profile once on a shared grid.
+Each grid entry averages the same 4-by-4 samples over one detector pixel.
+Grid entries are spaced 1/32 of a detector pixel apart in offset from the
+source centroid. The fitter uses bicubic interpolation to evaluate the
+integrated profile and its centroid derivatives. All sources share a
+single temporary grid in RAM, capped at about 6.5 MB per fit. Very narrow
+Penny wings still use direct integration near the core.
+
+The optional empirical lookup remains separate. With bilinear lookup,
+the C++ fitter evaluates the empirical terms at each source's subpixel
+offset and weights any spatial terms using the source position on the
+detector. The same shared analytic grid can therefore be used across the
+detector. The batched C++ flux conversion also applies the empirical
+correction at each fitted source position.
+
 Use ``psfname="auto"`` to select an analytic profile before applying an
 optional lookup correction.
 

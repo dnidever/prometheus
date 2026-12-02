@@ -449,3 +449,56 @@ def test_native_sequential_bilinear_lookup(monkeypatch, spatial, empirical, fine
             np.testing.assert_allclose(row['flux_error'], expected * row['amp_error'], rtol=1e-12)
     assert np.all(np.isfinite(result["amp_error"]))
     np.testing.assert_allclose(model.data[~image.mask], reference_model.data[~image.mask], atol=0.1)
+
+
+@pytest.mark.parametrize("family,params", [
+    (models.PSFGaussian, [0.72, 0.92, 0.3]),
+    (models.PSFMoffat, [1.1, 1.3, 0.3, 4.0]),
+    (models.PSFPenny, [0.72, 0.92, 0.3, 0.1, 1.3]),
+    (models.PSFPenny, [0.72, 0.92, 0.3, 0.05, 0.033]),
+])
+def test_native_sequential_sampled_binned_profile(monkeypatch, family, params):
+    from prometheus import groupfit_cpp
+
+    psf = family(params, npix=7, binned=True)
+    if not groupfit_cpp.supports_sequential_fit(psf):
+        pytest.skip("Native sequential fitting is unavailable")
+
+    rng = np.random.default_rng(212)
+    rows, cols = np.mgrid[:40, :40]
+    origin_x, origin_y = 8 * cols.ravel() + 4, 8 * rows.ravel() + 4
+    xc, yc = (origin_x + rng.uniform(-0.5, 0.5, origin_x.size),
+              origin_y + rng.uniform(-0.5, 0.5, origin_y.size))
+    amplitude = rng.uniform(80.0, 120.0, xc.size)
+    data = np.full((320, 320), 30.0)
+    dy, dx = np.mgrid[-3:4, -3:4]
+    for bx, by, x, y, amp in zip(origin_x, origin_y, xc, yc, amplitude):
+        px, py = bx + dx, by + dy
+        data[py, px] += psf(px, py, [amp, x, y])
+    image = CCDData(data, error=np.ones_like(data))
+    seed = Table(dict(x=xc + 0.23, y=yc - 0.19, amp=0.88 * amplitude))
+
+    def run():
+        return allfit.fit(
+            psf, image, seed, method="sequential", fitradius=2, maxiter=12,
+            minpercdiff=0.001, reskyiter=0, skyfit=False,
+        )
+
+    result, model, _ = run()
+    native = groupfit_cpp.sequential_fit
+
+    def direct_integration(*args):
+        # Extending one bound disables tabulation. The isolated star's
+        # solution is well inside both the original and extended bounds.
+        args = list(args)
+        args[7] = args[7].copy()
+        args[7][1] += 20
+        return native(*args)
+
+    monkeypatch.setattr(groupfit_cpp, "sequential_fit", direct_integration)
+    reference, exact_model, _ = run()
+    np.testing.assert_allclose(result["amp"], reference["amp"], rtol=2e-5)
+    np.testing.assert_allclose(result["x"], reference["x"], atol=3e-5, rtol=0)
+    np.testing.assert_allclose(result["y"], reference["y"], atol=3e-5, rtol=0)
+    np.testing.assert_allclose(result["amp_error"], reference["amp_error"], rtol=2e-4)
+    np.testing.assert_allclose(model.data, exact_model.data, atol=0.002)
