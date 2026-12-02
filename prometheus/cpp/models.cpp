@@ -2545,7 +2545,7 @@ PixelBox forced_box(double x, double y, double radius, py::ssize_t nx, py::ssize
 // Fractional-phase lookup as in the standalone lanczos package. Interpolate
 // between tabulated phases to retain double-precision weights in the coadd.
 std::array<double, 6> lanczos3_weights(double phase) {
-    constexpr int steps = 8192;
+    static constexpr int steps = 8192;
     static const auto table = [] {
         std::array<std::array<double, 6>, steps + 1> lut{};
         const auto sinc = [](double x) {
@@ -2596,7 +2596,7 @@ py::tuple resample_lanczos3(const DoubleArray& data, const DoubleArray& variance
     const auto* px = x.data();
     const auto* pypos = y.data();
     py::ssize_t count = 0;
-    constexpr double eps = 1.e-7;
+    static constexpr double eps = 1.e-7;
     const auto snap = [](double p, py::ssize_t limit) {
         p = std::clamp(p, 0., static_cast<double>(limit - 1));
         const double nearest = std::round(p);
