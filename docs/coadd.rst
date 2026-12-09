@@ -84,3 +84,26 @@ The stack propagates input errors assuming independent pixels
 within each exposure. Interpolation correlates neighboring output pixels,
 so the error image alone does not calibrate the significance of
 filtered detections. Pixels with no contributors are masked.
+
+Colour images
+-------------
+
+``rgb_image`` makes an 8-bit colour composite from three aligned stacks
+with the asinh stretch of Lupton et al. (2004), which keeps colours
+faithful and lets bright regions saturate to their own hue. Give the bands
+from red to blue on one output grid. Masked pixels show as black.
+
+.. code-block:: python
+
+    from prometheus import coadd, rgb_image
+
+    grid = dict(output_wcs=wcs, shape=(2400, 2400), resampling="lanczos",
+                subtract_sky=True, sky_box_size=512, reject_outliers=True)
+    g, r, i = (coadd(visits[band], flux_scales=scales[band], **grid)
+               for band in "gri")
+    rgb = rgb_image(i, r, g, scales=(1., 1.1, 1.5), filename="color.png")
+
+``scales`` balances the colours, ``stretch`` sets where the stretch turns
+from linear to logarithmic (by default a few times the sky noise), and a
+larger ``Q`` shows more of the bright end. Writing a file needs Pillow or
+matplotlib.
