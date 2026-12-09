@@ -9,7 +9,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
 import numpy as np
-from scipy.ndimage import binary_dilation, maximum_filter, uniform_filter
+from scipy.ndimage import binary_dilation, label, maximum_filter, uniform_filter
 
 from ._joint_detection import _TILE, _footprint, _sampled_projection
 from .ccddata import CCDData
@@ -186,6 +186,42 @@ def _visit_tiles(image, data, variance, grid, bounds, projection, resample):
             yield np.s_[y:y + len(ys), x:x + len(xs)], usable, values, noise
 
 
+def _trail_mask(direct, grow, min_length=80, elongation=2.5):
+    """Widen long, straight groups of rejected pixels (satellite or aircraft trails).
+
+    Each 8-connected group of direct outliers at least min_length pixels long
+    and elongation times longer than wide (width measured as a uniform band,
+    sqrt(12) times the rms across the major axis) is replaced by a band along its
+    major axis, widened by grow pixels on each side and at both ends, which
+    covers the faint wings of the trail.
+    """
+    labels, count = label(direct, structure=np.ones((3, 3), dtype=bool))
+    band = np.zeros(direct.shape, dtype=bool)
+    if count == 0:
+        return band
+    sizes = np.bincount(labels.ravel())
+    yy = xx = None
+    for k in np.nonzero(sizes >= min_length)[0]:
+        if k == 0:
+            continue
+        ys, xs = np.nonzero(labels == k)
+        cy, cx = ys.mean(), xs.mean()
+        evals, evecs = np.linalg.eigh(np.cov(np.vstack([xs - cx, ys - cy])))
+        minor = max(evals[0], 1. / 12)
+        ux, uy = evecs[:, 1]
+        along = (xs - cx) * ux + (ys - cy) * uy
+        length = np.ptp(along)
+        if length < min_length or length < elongation * np.sqrt(12. * minor):
+            continue
+        if yy is None:
+            yy, xx = np.indices(direct.shape)
+        a = (xx - cx) * ux + (yy - cy) * uy
+        p = (yy - cy) * ux - (xx - cx) * uy
+        band |= ((np.abs(p) <= 2. * np.sqrt(minor) + grow)
+                 & (a >= along.min() - grow) & (a <= along.max() + grow))
+    return band
+
+
 def _mesh_size(box_size):
     box = np.broadcast_to(np.asarray(box_size), (2,))
     if not np.all(np.isfinite(box)) or np.any(box < 1) or np.any(box != np.round(box)):
@@ -300,7 +336,7 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
           shape=None, center=None, pixel_scale=None, rotation=0., weights=None,
           flux_scales=None, subtract_sky=False, sky_box_size=None,
           reject_outliers=False, outlier_nsigma=5., outlier_fraction=2.,
-          outlier_grow=2, outlier_sides='positive', outlier_smooth=0,
+          outlier_grow=2, outlier_sides='positive', outlier_smooth=0, trail_grow=0,
           match_background=False,
           match_binning=8, match_iterations=30, return_coverage=False,
           return_rejected=False, return_offsets=False, max_pixels=50_000_000):
@@ -343,8 +379,12 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
     above outlier_nsigma, measured as a robust z-score among the box means
     of that visit's tile (so correlated noise from resampling and small sky
     differences do not trigger it), which catches faint,
-    wide artefacts such as the wings of satellite trails. Pixels covered by
-    one visit are not tested.
+    wide artefacts such as the wings of satellite trails. Set trail_grow to a
+    width in pixels (e.g. 40) to widen long, straight groups of outliers
+    (at least 80 pixels long and 2.5 times longer than wide, within each
+    256-pixel output tile) by that much on
+    each side and at both ends, removing trail wings that are too faint
+    to detect. Pixels covered by one visit are not tested.
     Rejection resamples every visit twice.
 
     Set match_background=True to remove a constant offset from each visit so
@@ -376,7 +416,8 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
         raise ValueError("Use outlier_sides='positive' or 'both'")
     if reject_outliers and not (np.isfinite(outlier_nsigma) and outlier_nsigma > 0
                                 and np.isfinite(outlier_fraction) and outlier_fraction >= 0
-                                and index(outlier_grow) >= 0 and index(outlier_smooth) >= 0):
+                                and index(outlier_grow) >= 0 and index(outlier_smooth) >= 0
+                                and index(trail_grow) >= 0):
         raise ValueError('Outlier nsigma must be positive, fraction and grow nonnegative')
     if sky_box_size is not None:
         _mesh_size(sky_box_size)
@@ -542,6 +583,10 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
             if outlier_grow > 0:
                 flagged = binary_dilation(direct, structure=grow,
                                           iterations=outlier_grow) & usable
+            trail = None
+            if trail_grow > 0:
+                trail = _trail_mask(direct, trail_grow) & usable & ~flagged
+                flagged = flagged | trail
             keep = ~flagged[usable]
             accumulate(dst, usable & ~flagged, values[keep], noise[keep], coefficient[keep])
             rejected[dst][flagged] += 1
@@ -552,6 +597,9 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
             if outlier_grow > 0:
                 severity = np.where(direct, severity,
                                     maximum_filter(severity, size=2 * outlier_grow + 1))
+            if trail is not None and trail.any():
+                # Trail wings are less suspect than the trail itself.
+                severity[trail] = severity[direct].min()
             rows, cols = np.nonzero(flagged)
             score = severity[rows, cols]
             view = best[0][dst]

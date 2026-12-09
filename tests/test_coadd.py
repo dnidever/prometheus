@@ -289,3 +289,27 @@ def test_coadd_outlier_smooth_catches_faint_wide_trail_wings():
     assert plain[trail].mean() < .1
     assert smooth[trail].mean() > .9
     assert smooth[distance > 30].mean() < 1.e-3
+
+
+def test_coadd_trail_grow_removes_undetectable_trail_wings():
+    rng = np.random.default_rng(5)
+    shape = (200, 200)
+    y, x = np.indices(shape)
+    wcs = make_wcs()
+    wcs.wcs.crpix = [100.5, 100.5]
+    visits = [CCDData(rng.normal(0., 1., shape), error=np.ones(shape), wcs=wcs)
+              for _ in range(5)]
+    distance = np.abs(x - .5 * y - 40.) / np.hypot(1., .5)
+    visits[3].data += 50. * (distance < 2) + .3 * (distance < 25)  # core plus faint wings
+    # A compact cosmic ray is not widened.
+    visits[1].data[20:23, 170:173] += 100.
+    kwargs = dict(output_wcs=wcs, shape=shape, projection='exact', reject_outliers=True,
+                  return_rejected=True)
+    _, plain = coadd(visits, **kwargs)
+    _, wide = coadd(visits, trail_grow=30, **kwargs)
+    wings = (distance > 5) & (distance < 25)
+    assert plain[wings].mean() < .1
+    assert wide[wings].mean() > .95
+    assert wide[distance > 60].sum() == plain[distance > 60].sum() > 0
+    with pytest.raises(ValueError):
+        coadd(visits, trail_grow=-1, **kwargs)

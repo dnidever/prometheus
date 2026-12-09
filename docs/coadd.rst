@@ -78,6 +78,13 @@ whose mean excess over the box is significant. The significance is a
 robust z-score among the box means of each visit's 256-pixel tile, which
 absorbs noise correlated by resampling and small sky differences.
 
+Satellite trails also have wide wings too faint for either test. Set
+``trail_grow`` to a width in pixels (e.g. 40) to widen long, straight
+groups of rejected pixels (at least 80 pixels long and 2.5 times longer
+than wide within a 256-pixel tile) by that much on each side and at both
+ends. Short pieces of a trail that only clip a tile corner are not
+widened.
+
 Matching backgrounds
 --------------------
 
