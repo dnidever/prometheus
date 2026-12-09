@@ -9,7 +9,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
 import numpy as np
-from scipy.ndimage import binary_dilation, maximum_filter
+from scipy.ndimage import binary_dilation, maximum_filter, uniform_filter
 
 from ._joint_detection import _TILE, _footprint, _sampled_projection
 from .ccddata import CCDData
@@ -19,10 +19,6 @@ try:
     from ._models_cpp import resample_lanczos3 as _native_lanczos3
 except ImportError:
     _native_lanczos3 = None
-try:
-    from ._models_cpp import estimate_background
-except ImportError:
-    estimate_background = None
 
 
 def _science_hdu(hdus):
@@ -227,17 +223,6 @@ def _prepare_visit(source, scale, unit, subtract_sky, sky_box_size, resample):
     return image, data, variance, unit
 
 
-def _local_background(image, valid):
-    """Large-scale level of the outlier reference, used to scale its tolerance."""
-    if estimate_background is not None:
-        try:
-            return np.asarray(estimate_background(np.where(valid, image, 0.).astype(np.float32),
-                                                  ~valid, 64, 64), dtype=float)
-        except (ValueError, RuntimeError):
-            pass
-    return np.full(image.shape, np.median(image[valid]) if valid.any() else 0.)
-
-
 def _outlier_reference(planes, extremes, coverage, fraction):
     """Build the trimmed reference image, its variance, and the outlier tolerance.
 
@@ -259,10 +244,55 @@ def _outlier_reference(planes, extremes, coverage, fraction):
     np.divide(np.maximum(variance, 0.), np.square(weight), out=reference_var, where=has_ref)
     tolerance = np.zeros(coverage.shape)
     if fraction > 0 and has_ref.any():
-        level = reference - _local_background(reference, has_ref)
+        # Measure the reference above the overall sky, so smooth bright light
+        # (galaxies, nebulae) is tolerated like stars and only sharp, single-visit
+        # excesses are rejected.
+        # Only light at least 3 sigma above the reference noise counts, so noise
+        # peaks on blank sky do not raise the threshold.
+        level = reference - np.median(reference[has_ref]) - 3. * np.sqrt(reference_var)
         peak = maximum_filter(np.where(has_ref, level, -np.inf), size=3)
         tolerance = fraction * np.clip(np.where(has_ref, peak, 0.), 0., None)
     return has_ref, reference, reference_var, tolerance
+
+
+def _match_offsets(samples, steps, tolerance):
+    """Solve for additive per-visit offsets that equalize overlapping backgrounds.
+
+    samples holds (flat pixel index, value, weight) arrays for each visit on a
+    coarse grid. Each iteration moves every visit halfway toward the median
+    difference from the weighted mean of the other visits that overlap it,
+    then removes the mean offset so the overall sky level is unchanged.
+    """
+    offsets = np.zeros(len(samples))
+    if len(samples) < 2:
+        return offsets
+    size = 1 + max((int(idx.max()) for idx, _, _ in samples if idx.size), default=0)
+    weight = np.zeros(size)
+    for idx, _, wts in samples:
+        weight += np.bincount(idx, wts, minlength=size)
+    overlaps = [weight[idx] - wts > 1.e-12 * weight[idx] for idx, _, wts in samples]
+    # Only visits that overlap others are matched; the rest keep their level.
+    linked = np.array([overlap.sum() >= 25 for overlap in overlaps])
+    if linked.sum() < 2:
+        return offsets
+    counts = np.array([idx.size for idx, _, _ in samples], dtype=float)
+    for _ in range(steps):
+        signal = np.zeros(size)
+        for (idx, values, wts), offset in zip(samples, offsets):
+            signal += np.bincount(idx, wts * (values - offset), minlength=size)
+        update = np.zeros_like(offsets)
+        for v, ((idx, values, wts), offset, overlap) in enumerate(zip(samples, offsets,
+                                                                    overlaps)):
+            if not linked[v]:
+                continue
+            others = weight[idx][overlap] - wts[overlap]
+            reference = (signal[idx][overlap] - (wts * (values - offset))[overlap]) / others
+            update[v] = .5 * np.median(values[overlap] - offset - reference)
+        update[linked] -= np.average(update[linked], weights=counts[linked])
+        offsets += update
+        if np.max(np.abs(update)) < tolerance:
+            break
+    return offsets
 
 
 def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear',
@@ -270,8 +300,10 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
           shape=None, center=None, pixel_scale=None, rotation=0., weights=None,
           flux_scales=None, subtract_sky=False, sky_box_size=None,
           reject_outliers=False, outlier_nsigma=5., outlier_fraction=2.,
-          outlier_grow=2, outlier_sides='positive', return_coverage=False,
-          return_rejected=False, max_pixels=50_000_000):
+          outlier_grow=2, outlier_sides='positive', outlier_smooth=0,
+          match_background=False,
+          match_binning=8, match_iterations=30, return_coverage=False,
+          return_rejected=False, return_offsets=False, max_pixels=50_000_000):
     """Stack Prometheus CCDData images or FITS paths using a celestial WCS.
 
     Methods are inverse-variance weighted mean ('ivar'), mean ('mean'), and
@@ -299,19 +331,36 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
     faintest one where four or more visits overlap). The second pass drops a
     resampled visit pixel that exceeds the reference by more than
     outlier_nsigma times the combined error plus outlier_fraction times the
-    local peak of the background-subtracted reference, then grows the
+    local peak of the reference above its median level (counting only light
+    at least 3 sigma above the reference noise), then grows the
     rejected area by outlier_grow pixels. The fractional term keeps the cores
-    of stars from sharper visits; the grow covers Lanczos ringing. Where
+    of stars from sharper visits and keeps smooth bright light, such as galaxy
+    disks, when flux scales differ slightly; the grow covers Lanczos ringing. Where
     every contribution to a pixel is rejected, the least deviant one is
     kept, so rejection never opens holes. Use outlier_sides='both' to also
-    reject pixels below the reference. Pixels covered by one visit are not
-    tested.
+    reject pixels below the reference. Set outlier_smooth to a box size in
+    pixels (e.g. 9) to also reject areas whose mean excess over the box is
+    above outlier_nsigma, measured as a robust z-score among the box means
+    of that visit's tile (so correlated noise from resampling and small sky
+    differences do not trigger it), which catches faint,
+    wide artefacts such as the wings of satellite trails. Pixels covered by
+    one visit are not tested.
     Rejection resamples every visit twice.
+
+    Set match_background=True to remove a constant offset from each visit so
+    that overlapping visits agree, which removes seams between detectors and
+    exposures. The visits are resampled onto a grid binned by match_binning
+    pixels, and the offsets are solved iteratively from the median difference
+    between each visit and the others that overlap it (at most
+    match_iterations steps). The mean offset is zero, so the overall sky
+    level is kept; combine with subtract_sky to set it. Matching reads every
+    visit once more.
 
     Returns a CCDData with propagated errors and a mask for zero coverage.
     Set return_coverage=True to also receive the count of contributing
-    exposures, and return_rejected=True for the count of rejected visit
-    pixels, in that order after the stack.
+    exposures, return_rejected=True for the count of rejected visit pixels,
+    and return_offsets=True for the background offset removed from each
+    input exposure (in output units), in that order after the stack.
     Resampling preserves surface brightness and propagates diagonal variances.
     """
     exposures = list(exposures)
@@ -327,10 +376,12 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
         raise ValueError("Use outlier_sides='positive' or 'both'")
     if reject_outliers and not (np.isfinite(outlier_nsigma) and outlier_nsigma > 0
                                 and np.isfinite(outlier_fraction) and outlier_fraction >= 0
-                                and index(outlier_grow) >= 0):
+                                and index(outlier_grow) >= 0 and index(outlier_smooth) >= 0):
         raise ValueError('Outlier nsigma must be positive, fraction and grow nonnegative')
     if sky_box_size is not None:
         _mesh_size(sky_box_size)
+    if match_background and not (index(match_binning) >= 1 and index(match_iterations) >= 1):
+        raise ValueError('match_binning and match_iterations must be positive integers')
     n = len(exposures)
     weights = np.ones(n) if weights is None else np.asarray(weights, dtype=float)
     scales = np.ones(n) if flux_scales is None else np.asarray(flux_scales, dtype=float)
@@ -353,6 +404,7 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
             raise ValueError('shape must be two positive dimensions in (rows, columns) order')
     active = [(exposure, weight, scale) for exposure, weight, scale
               in zip(exposures, weights, scales) if weight > 0]
+    positions = [i for i, weight in enumerate(weights) if weight > 0]
     geometries = [_geometry(source) for source, _, _ in active]
     grid = (_tan_grid(geometries, center, pixel_scale, rotation, shape)
             if output_wcs is None else deepcopy(output_wcs))
@@ -372,10 +424,11 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
     planes.append(coverage)
     rejected = np.zeros(shape, dtype=np.uint32)
     visits = []
-    for (source, weight, scale), (lo, hi) in zip(active, bounds):
+    for position, (source, weight, scale), (lo, hi), geometry in zip(positions, active, bounds,
+                                                                      geometries):
         tile = np.maximum(lo, 0), np.minimum(hi, shape[::-1])
         if not np.any(tile[0] >= tile[1]):
-            visits.append((source, weight, scale, tile))
+            visits.append([source, weight, scale, tile, 0., position, geometry])
     extremes = None
     if reject_outliers:
         extremes = [[np.full(shape, -np.inf, dtype=np.float32), np.zeros(shape, np.float32),
@@ -383,16 +436,45 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
                     [np.full(shape, np.inf, dtype=np.float32), np.zeros(shape, np.float32),
                      np.zeros(shape, np.float32)]]
     unit = None
+    offsets = np.zeros(n)
+    if match_background and len(visits) > 1:
+        step = index(match_binning)
+        coarse = grid.slice((np.s_[::step], np.s_[::step]))
+        coarse_shape = tuple(-(-axis // step) for axis in shape)
+        samples, noises = [], []
+        for visit in visits:
+            source, weight, scale, _, _, _, (wcs, (ny, nx)) = visit
+            lo, hi = _footprint(dict(wcs=wcs, nx=nx, ny=ny), coarse)
+            tile = np.maximum(lo, 0), np.minimum(hi, coarse_shape[::-1])
+            idx, vals, wts = [], [], []
+            if not np.any(tile[0] >= tile[1]):
+                image, data, variance, unit = _prepare_visit(source, scale, unit, subtract_sky,
+                                                             sky_box_size, _bilinear)
+                for dst, usable, values, noise in _visit_tiles(image, data, variance, coarse,
+                                                               tile, projection, _bilinear):
+                    rows, cols = np.nonzero(usable)
+                    idx.append((rows + dst[0].start) * coarse_shape[1] + cols + dst[1].start)
+                    vals.append(values)
+                    wts.append(1. / noise if method == 'ivar' else np.full(len(values), 1.))
+                    noises.append(np.sqrt(noise))
+            samples.append(tuple(np.concatenate(a) if a else np.empty(0, dtype)
+                                 for a, dtype in ((idx, np.int64), (vals, float), (wts, float))))
+        tolerance = 1.e-3 * (np.median(np.concatenate(noises)) if noises else 1.)
+        for visit, offset in zip(visits, _match_offsets(samples, index(match_iterations),
+                                                        tolerance)):
+            visit[4] = offset
+            offsets[visit[5]] = offset
+        del samples
 
     def contributions():
         nonlocal unit
-        for source, weight, scale, tile in visits:
+        for source, weight, scale, tile, offset, _, _ in visits:
             image, data, variance, unit = _prepare_visit(source, scale, unit, subtract_sky,
                                                          sky_box_size, resample)
             for dst, usable, values, noise in _visit_tiles(image, data, variance, grid, tile,
                                                            projection, resample):
                 coefficient = weight / noise if method == 'ivar' else np.full(len(values), weight)
-                yield dst, usable, values, noise, coefficient
+                yield dst, usable, values - offset, noise, coefficient
 
     def accumulate(dst, where, values, noise, coefficient):
         planes[0][dst][where] += coefficient * values
@@ -430,6 +512,29 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
             excess = difference - outlier_nsigma * sigma - tolerance[dst][usable]
             direct = np.zeros(usable.shape, dtype=bool)
             direct[usable] = has_ref[dst][usable] & (excess > 0)
+            if outlier_smooth > 1:
+                # Mean excess over a box, in units of its own noise, flags faint
+                # extended artefacts such as the wings of satellite trails.
+                tested = np.zeros(usable.shape)
+                tested[usable] = has_ref[dst][usable]
+                z = np.zeros(usable.shape)
+                z[usable] = (excess + outlier_nsigma * sigma) / sigma * tested[usable]
+                count = uniform_filter(tested, outlier_smooth, mode='constant') * outlier_smooth**2
+                mean = uniform_filter(z, outlier_smooth, mode='constant') * outlier_smooth**2
+                significance = np.divide(mean, np.sqrt(count), out=np.zeros_like(mean),
+                                         where=count >= .5 * outlier_smooth**2)
+                # Resampling correlates neighbouring pixels and input errors are
+                # not exact, so rescale to a robust z-score within the tile.
+                valid = (count >= .5 * outlier_smooth**2) & (tested > 0)
+                if valid.sum() > 100:
+                    values_ = significance[valid]
+                    center = np.median(values_)
+                    spread = 1.4826 * np.median(np.abs(values_ - center))
+                    if spread > 0:
+                        significance = (significance - center) / spread
+                broad = (significance > outlier_nsigma) & valid
+                excess = np.where(broad[usable], np.maximum(excess, 1.e-6 * sigma), excess)
+                direct |= broad
             if not direct.any():
                 accumulate(dst, usable, values, noise, coefficient)
                 continue
@@ -471,5 +576,6 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
     error[~covered] = 1.e30
     stacked = CCDData(signal, error=error, mask=~covered, wcs=grid, unit=unit,
                       meta=grid.to_header(relax=True))
-    extras = ([coverage] if return_coverage else []) + ([rejected] if return_rejected else [])
+    extras = (([coverage] if return_coverage else []) + ([rejected] if return_rejected else [])
+              + ([offsets] if return_offsets else []))
     return (stacked, *extras) if extras else stacked

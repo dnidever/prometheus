@@ -68,6 +68,36 @@ the reference.
 ``coverage`` counts those kept. Rejection takes about twice to three
 times as long as a single pass.
 
+The star-core tolerance counts only reference light at least 3 sigma
+above the reference noise, so it does not blunt rejection on blank sky,
+and it also protects smooth bright light such as galaxy disks when flux
+scales differ by a few percent. Faint, wide artefacts such as the wings of
+satellite trails are below the per-pixel threshold. Set
+``outlier_smooth`` to a box size in pixels (e.g. 9) to also reject areas
+whose mean excess over the box is significant. The significance is a
+robust z-score among the box means of each visit's 256-pixel tile, which
+absorbs noise correlated by resampling and small sky differences.
+
+Matching backgrounds
+--------------------
+
+Detectors and exposures rarely agree exactly on the sky level, which
+leaves seams in the stack. Set ``match_background=True`` to remove one
+constant offset per visit so that overlapping visits agree. Each visit is
+resampled once more, with bilinear interpolation, onto a grid binned by
+``match_binning`` pixels (default 8). The offsets are then solved in
+memory: each step moves every visit halfway toward the median difference
+from the weighted mean of the other visits that overlap it, for at most
+``match_iterations`` steps. The offsets average to zero, weighted by
+footprint, so the overall sky level is kept. Set it with ``subtract_sky``
+first. ``return_offsets=True`` returns the offset removed from each input
+exposure, in output units, after any coverage and rejection maps.
+
+Matching only works where visits overlap. Visits that share no sky with
+the others keep their own level. For a galaxy that fills a detector, a
+mesh sky (``sky_box_size``) removes part of the galaxy. Subtract a single
+level per detector (for example a clipped median) and then match.
+
 Set ``resampling="bilinear"`` (the default) or ``resampling="lanczos"`` for
 Lanczos-3, which uses the compiled extension when available. Both kernels account for masked or missing input pixels and
 preserve surface brightness. Lanczos-3 uses a wider kernel and can ring

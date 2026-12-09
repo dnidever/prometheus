@@ -201,3 +201,91 @@ def test_coadd_outlier_sides():
     both, rejected = coadd(visits, outlier_sides='both', **kwargs)
     assert positive[30, 15] == 0 and rejected[30, 15] == 1
     assert abs(both.data[30, 15] - 5.) < 4.
+
+
+def _shifted(data, shift, error=1.):
+    wcs = make_wcs()
+    wcs.wcs.crpix += [shift, 0.]
+    return CCDData(np.asarray(data, dtype=float), error=np.full(data.shape, error), wcs=wcs)
+
+
+@pytest.mark.parametrize('resampling', ['bilinear', 'lanczos'])
+def test_coadd_background_matching_removes_seams(resampling):
+    rng = np.random.default_rng(5)
+    shape = (48, 48)
+    y, x = np.indices(shape)
+    scene = 200. * np.exp(-((x - 24.)**2 + (y - 24.)**2) / 6.)
+    levels = np.array([3., -2., 6.])
+    shifts = [0., 12., -12.]
+    visits = [_shifted(np.roll(scene, int(s), axis=1) + level + rng.normal(0., .2, shape), s)
+              for level, s in zip(levels, shifts)]
+    kwargs = dict(output_wcs=make_wcs(), shape=shape, projection='exact',
+                  resampling=resampling, return_offsets=True)
+    plain, none = coadd(visits, **kwargs)
+    matched, offsets = coadd(visits, match_background=True, match_binning=2, **kwargs)
+    assert np.all(none == 0.)
+    np.testing.assert_allclose(offsets - offsets.mean(), levels - levels.mean(), atol=.05)
+    sky = np.abs(y - 24) > 12
+    seam = np.ptp(np.nanmedian(np.where(sky, matched.data, np.nan)[:, 4:-4], axis=0))
+    assert seam < .3
+    assert np.ptp(np.nanmedian(np.where(sky, plain.data, np.nan)[:, 4:-4], axis=0)) > 2.
+
+
+def test_coadd_background_matching_offsets_per_input_and_validation():
+    shape = (48, 48)
+    first = _shifted(np.full(shape, 1.), 0.)
+    second = _shifted(np.full(shape, 3.), 6.)
+    unused = _shifted(np.full(shape, 50.), 0.)
+    kwargs = dict(output_wcs=make_wcs(), shape=shape, projection='exact',
+                  match_background=True, match_binning=4)
+    stack, offsets = coadd([first, unused, second], weights=[1., 0., 1.],
+                           return_offsets=True, **kwargs)
+    # Offsets are zero on average, weighted by footprint, so the sky level is kept.
+    np.testing.assert_allclose(offsets[2] - offsets[0], 2., atol=1.e-6)
+    assert offsets[1] == 0. and offsets[0] < 0. < offsets[2]
+    assert np.ptp(stack.data[~stack.mask]) < 1.e-6
+    with pytest.raises(ValueError):
+        coadd([first, second], match_binning=0, **{k: v for k, v in kwargs.items()
+                                                   if k != 'match_binning'})
+    alone, single = coadd([first], return_offsets=True, **kwargs)
+    assert single[0] == 0.
+    far = make_wcs()
+    far.wcs.crpix += [200., 0.]                 # shares no sky with the others
+    isolated = CCDData(np.full(shape, 9.), error=np.ones(shape), wcs=far)
+    _, offsets = coadd([first, second, isolated], return_offsets=True,
+                       **dict(kwargs, shape=(48, 300)))
+    assert offsets[2] == 0. and offsets[1] - offsets[0] == pytest.approx(2., abs=1.e-6)
+
+
+def test_coadd_outliers_keep_bright_smooth_light_with_scale_errors():
+    rng = np.random.default_rng(11)
+    shape = (48, 48)
+    y, x = np.indices(shape)
+    galaxy = 2000. * np.exp(-np.hypot(x - 24., (y - 24.) / .6) / 8.)
+    visits = [_visit(galaxy * scale + rng.normal(0., 1., shape))
+              for scale in (1., 1.03, .97, 1.02)]
+    visits[1].data[30, 12] += 3000.
+    _, rejected = coadd(visits, output_wcs=make_wcs(), shape=shape, projection='exact',
+                        reject_outliers=True, return_rejected=True)
+    assert rejected[30, 12] == 1
+    assert rejected.sum() <= 25
+
+
+def test_coadd_outlier_smooth_catches_faint_wide_trail_wings():
+    rng = np.random.default_rng(21)
+    shape = (256, 256)
+    y, x = np.indices(shape)
+    wcs = make_wcs()
+    wcs.wcs.crpix = [128.5, 128.5]
+    visits = [CCDData(rng.normal(0., 1., shape), error=np.ones(shape), wcs=wcs)
+              for _ in range(5)]
+    distance = np.abs(x - y) / np.sqrt(2.)
+    visits[2].data += 1.2 * np.exp(-distance**2 / (2 * 6.**2))   # wide, faint wings
+    kwargs = dict(output_wcs=wcs, shape=shape, projection='exact', reject_outliers=True,
+                  return_rejected=True)
+    _, plain = coadd(visits, **kwargs)
+    _, smooth = coadd(visits, outlier_smooth=9, **kwargs)
+    trail = distance < 5
+    assert plain[trail].mean() < .1
+    assert smooth[trail].mean() > .9
+    assert smooth[distance > 30].mean() < 1.e-3
