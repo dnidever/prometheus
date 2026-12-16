@@ -291,13 +291,57 @@ def _outlier_reference(planes, extremes, coverage, fraction):
     return has_ref, reference, reference_var, tolerance
 
 
+def _solve_offsets(samples, overlaps, linked, weight, size, counts):
+    """Direct weighted least-squares offsets for the linked visits (see _match_offsets).
+
+    Minimizes sum w (value - offset_visit - sky_pixel)^2 over overlapping pixels.
+    Eliminating the sky gives (D - A^T diag(1/W) A) o = b, an n_visit square system.
+    The solve is repeated with samples clipped at 5 robust sigma from the current
+    model, so stars and cosmic rays that differ between visits barely pull it.
+    """
+    from scipy import sparse
+    n = len(samples)
+    rows, cols, wv, xv = [], [], [], []
+    for v, ((idx, values, wts), overlap) in enumerate(zip(samples, overlaps)):
+        if linked[v]:
+            rows.append(idx[overlap]); cols.append(np.full(overlap.sum(), v))
+            wv.append(wts[overlap]); xv.append(values[overlap])
+    rows, cols, wv, xv = (np.concatenate(a) for a in (rows, cols, wv, xv))
+    W = np.bincount(rows, wv, minlength=size)
+    invWv = 1. / np.maximum(W, 1e-300)
+    A = sparse.csr_matrix((wv, (rows, cols)), shape=(size, n))
+    M = (sparse.diags(np.asarray(A.sum(axis=0)).ravel()) - A.T @ sparse.diags(invWv) @ A).toarray()
+    # pin the free constant of each connected group with a tiny ridge, and the
+    # count-weighted mean offset with a constraint row
+    M[np.diag_indices(n)] += 1.e-8 * max(np.abs(np.diag(M)).max(), 1e-300)
+    c = np.where(linked, counts, 0.)
+    lhs = np.vstack([M, np.abs(np.diag(M)).max() * c / c.sum()])
+    offsets = np.zeros(n)
+    for _ in range(3):
+        # clip samples more than 5 robust sigma from the current model (stars and
+        # cosmic rays that differ between visits), then solve again
+        sky = np.bincount(rows, wv * (xv - offsets[cols]), minlength=size) * invWv
+        resid = xv - offsets[cols] - sky[rows]
+        mad = 1.4826 * np.median(np.abs(resid))
+        xc = xv if mad == 0 else offsets[cols] + sky[rows] + np.clip(resid, -5 * mad, 5 * mad)
+        X = np.bincount(rows, wv * xc, minlength=size)
+        b = np.bincount(cols, wv * xc, minlength=n) - A.T @ (X * invWv)
+        offsets = np.linalg.lstsq(lhs, np.concatenate([b, [0.]]), rcond=None)[0]
+    offsets[~linked] = 0.
+    return offsets
+
+
 def _match_offsets(samples, steps, tolerance):
     """Solve for additive per-visit offsets that equalize overlapping backgrounds.
 
     samples holds (flat pixel index, value, weight) arrays for each visit on a
-    coarse grid. Each iteration moves every visit halfway toward the median
-    difference from the weighted mean of the other visits that overlap it,
-    then removes the mean offset so the overall sky level is unchanged.
+    coarse grid. The offsets are first solved directly by weighted least
+    squares (each pixel's sky is a free parameter, eliminated in the normal
+    equations), which removes offsets shared by large groups of visits that
+    local updates are slow to correct. They are then refined robustly: each
+    iteration moves every visit halfway toward the median difference from the
+    weighted mean of the other visits that overlap it. The mean offset is
+    removed so the overall sky level is unchanged.
     """
     offsets = np.zeros(len(samples))
     if len(samples) < 2:
@@ -312,6 +356,7 @@ def _match_offsets(samples, steps, tolerance):
     if linked.sum() < 2:
         return offsets
     counts = np.array([idx.size for idx, _, _ in samples], dtype=float)
+    offsets = _solve_offsets(samples, overlaps, linked, weight, size, counts)
     for _ in range(steps):
         signal = np.zeros(size)
         for (idx, values, wts), offset in zip(samples, offsets):
