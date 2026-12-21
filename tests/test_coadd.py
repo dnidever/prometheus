@@ -231,6 +231,47 @@ def test_coadd_background_matching_removes_seams(resampling):
     assert np.ptp(np.nanmedian(np.where(sky, plain.data, np.nan)[:, 4:-4], axis=0)) > 2.
 
 
+@pytest.mark.parametrize('resampling', ['bilinear', 'lanczos'])
+def test_coadd_background_matching_planes_remove_gradients(resampling):
+    rng = np.random.default_rng(11)
+    shape = (60, 60)
+    y, x = np.indices(shape)
+    shifts = [0., 10., -10., 5.]
+    levels = np.array([3., -2., 6., 1.])
+    slopes = np.array([[0., 0.], [.3, -.2], [0., 0.], [0., 0.]])   # per pixel in x, y
+    visits = []
+    for s, level, (gx, gy) in zip(shifts, levels, slopes):
+        ramp = gx * (x - 30.) + gy * (y - 30.)
+        visits.append(_shifted(level + ramp + rng.normal(0., .1, shape), s, error=.1))
+    kwargs = dict(output_wcs=make_wcs(), shape=shape, projection='exact',
+                  resampling=resampling, match_background=True, match_binning=2,
+                  return_offsets=True)
+    constant, _ = coadd(visits, **kwargs)
+    plane, terms = coadd(visits, match_order=1, **kwargs)
+    assert terms.shape == (4, 3)
+    # Slopes relative to the footprint-weighted mean recover the injected ramp.
+    np.testing.assert_allclose(terms[1, 1:] - terms[[0, 2, 3], 1:].mean(axis=0),
+                               slopes[1], atol=.01)
+    inner = np.s_[8:-8, 8:-8]
+
+    def seams(image):
+        """RMS about the best-fit plane: the visits' common slope is kept, seams are not."""
+        good = np.isfinite(image.data[inner]) & ~image.mask[inner]
+        A = np.column_stack([np.ones(good.sum()), x[inner][good], y[inner][good]])
+        z = image.data[inner][good]
+        return np.std(z - A @ np.linalg.lstsq(A, z, rcond=None)[0])
+
+    # Only pixel noise (about .05) remains with planes; constants leave the ramp's edges.
+    assert seams(plane) < .08 < .25 < seams(constant)
+
+
+def test_coadd_background_matching_order_validation():
+    visit = _shifted(np.ones((48, 48)), 0.)
+    with pytest.raises(ValueError):
+        coadd([visit, visit], output_wcs=make_wcs(), shape=(48, 48), match_background=True,
+              match_order=2)
+
+
 def test_coadd_background_matching_offsets_per_input_and_validation():
     shape = (48, 48)
     first = _shifted(np.full(shape, 1.), 0.)

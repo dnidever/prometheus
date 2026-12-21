@@ -291,61 +291,108 @@ def _outlier_reference(planes, extremes, coverage, fraction):
     return has_ref, reference, reference_var, tolerance
 
 
-def _solve_offsets(samples, overlaps, linked, weight, size, counts):
-    """Direct weighted least-squares offsets for the linked visits (see _match_offsets).
+def _basis(idx, width, frame, nterms):
+    """Background-model terms at flat coarse-grid indices: 1, then (x, y) offsets.
 
-    Minimizes sum w (value - offset_visit - sky_pixel)^2 over overlapping pixels.
-    Eliminating the sky gives (D - A^T diag(1/W) A) o = b, an n_visit square system.
-    The solve is repeated with samples clipped at 5 robust sigma from the current
-    model, so stars and cosmic rays that differ between visits barely pull it.
+    frame is (x center, y center, scale) in coarse pixels, so the slope terms
+    are of order one across the visit and the constant is its mean level.
+    """
+    terms = [np.ones(idx.size)]
+    if nterms > 1:
+        cx, cy, s = frame
+        terms += [(idx % width - cx) / s, (idx // width - cy) / s]
+    return np.array(terms)
+
+
+def _solve_offsets(samples, overlaps, linked, weight, size, counts, width, frames, nterms):
+    """Direct weighted least-squares background terms for the linked visits.
+
+    Minimizes sum w (value - model_visit - sky_pixel)^2 over overlapping pixels,
+    where model_visit is a constant (nterms=1) or a plane (nterms=3) in the
+    visit's frame (see _basis). Eliminating the sky gives
+    (F^T W F - A^T diag(1/W_pix) A) t = b, a square system with nterms
+    unknowns per visit. The solve is repeated with samples clipped at 5 robust
+    sigma from the current model, so stars and cosmic rays that differ between
+    visits barely pull it. Returns an (n_visit, nterms) array.
     """
     from scipy import sparse
-    n = len(samples)
-    rows, cols, wv, xv = [], [], [], []
+    n, K = len(samples), nterms
+    srow, svis, sw, sx, sf = [], [], [], [], []
     for v, ((idx, values, wts), overlap) in enumerate(zip(samples, overlaps)):
         if linked[v]:
-            rows.append(idx[overlap]); cols.append(np.full(overlap.sum(), v))
-            wv.append(wts[overlap]); xv.append(values[overlap])
-    rows, cols, wv, xv = (np.concatenate(a) for a in (rows, cols, wv, xv))
-    W = np.bincount(rows, wv, minlength=size)
+            srow.append(idx[overlap]); svis.append(np.full(overlap.sum(), v))
+            sw.append(wts[overlap]); sx.append(values[overlap])
+            sf.append(_basis(idx[overlap], width, frames[v], K))
+    srow, svis, sw, sx = (np.concatenate(a) for a in (srow, svis, sw, sx))
+    sf = np.concatenate(sf, axis=1)            # (K, n_sample) basis values
+    nsamp = srow.size
+    # F maps the n * K terms to the samples: entry (s, v K + k) = f_k at sample s.
+    sid = np.tile(np.arange(nsamp), K)
+    cols = (svis[None, :] * K + np.arange(K)[:, None]).ravel()
+    F = sparse.csr_matrix((sf.ravel(), (sid, cols)), shape=(nsamp, n * K))
+    P = sparse.csr_matrix((sw, (srow, np.arange(nsamp))), shape=(size, nsamp))  # weighted sample -> pixel sum
+    W = np.bincount(srow, sw, minlength=size)
     invWv = 1. / np.maximum(W, 1e-300)
-    A = sparse.csr_matrix((wv, (rows, cols)), shape=(size, n))
-    M = (sparse.diags(np.asarray(A.sum(axis=0)).ravel()) - A.T @ sparse.diags(invWv) @ A).toarray()
-    # pin the free constant of each connected group with a tiny ridge, and the
-    # count-weighted mean offset with a constraint row
-    M[np.diag_indices(n)] += 1.e-8 * max(np.abs(np.diag(M)).max(), 1e-300)
+    A = P @ F                                   # (pixels, terms): sum of w f per pixel
+    M = (F.T @ sparse.diags(sw) @ F - A.T @ sparse.diags(invWv) @ A).toarray()
+    # A tiny ridge pins the free level of each isolated group; a stronger one on
+    # the slopes keeps poorly constrained planes (narrow overlaps) near zero.
+    scale = max(np.abs(np.diag(M)).max(), 1e-300)
+    ridge = np.full(n * K, 1.e-8 * scale)
+    if K > 1:
+        slope = np.arange(n * K) % K != 0
+        ridge[slope] += 1.e-3 * np.repeat(np.bincount(svis, sw, minlength=n), K)[slope]
+    M[np.diag_indices(n * K)] += ridge
+    # The count-weighted mean of each term is zero: a common level or slope is
+    # indistinguishable from the sky itself.
     c = np.where(linked, counts, 0.)
-    lhs = np.vstack([M, np.abs(np.diag(M)).max() * c / c.sum()])
-    offsets = np.zeros(n)
+    gauge = np.zeros((K, n * K))
+    for k in range(K):
+        gauge[k, k::K] = scale * c / c.sum()
+    lhs = np.vstack([M, gauge])
+    terms = np.zeros(n * K)
     for _ in range(3):
         # clip samples more than 5 robust sigma from the current model (stars and
         # cosmic rays that differ between visits), then solve again
-        sky = np.bincount(rows, wv * (xv - offsets[cols]), minlength=size) * invWv
-        resid = xv - offsets[cols] - sky[rows]
+        model = F @ terms
+        sky = (P @ (sx - model)) * invWv
+        resid = sx - model - sky[srow]
         mad = 1.4826 * np.median(np.abs(resid))
-        xc = xv if mad == 0 else offsets[cols] + sky[rows] + np.clip(resid, -5 * mad, 5 * mad)
-        X = np.bincount(rows, wv * xc, minlength=size)
-        b = np.bincount(cols, wv * xc, minlength=n) - A.T @ (X * invWv)
-        offsets = np.linalg.lstsq(lhs, np.concatenate([b, [0.]]), rcond=None)[0]
-    offsets[~linked] = 0.
-    return offsets
+        xc = sx if mad == 0 else model + sky[srow] + np.clip(resid, -5 * mad, 5 * mad)
+        b = F.T @ (sw * xc) - A.T @ ((P @ xc) * invWv)
+        terms = np.linalg.lstsq(lhs, np.concatenate([b, np.zeros(K)]), rcond=None)[0]
+    terms = terms.reshape(n, K)
+    terms[~linked] = 0.
+    return terms
 
 
-def _match_offsets(samples, steps, tolerance):
-    """Solve for additive per-visit offsets that equalize overlapping backgrounds.
+def _match_offsets(samples, steps, tolerance, width=1, order=0):
+    """Solve for additive per-visit background models that equalize overlaps.
 
     samples holds (flat pixel index, value, weight) arrays for each visit on a
-    coarse grid. The offsets are first solved directly by weighted least
-    squares (each pixel's sky is a free parameter, eliminated in the normal
-    equations), which removes offsets shared by large groups of visits that
-    local updates are slow to correct. They are then refined robustly: each
-    iteration moves every visit halfway toward the median difference from the
-    weighted mean of the other visits that overlap it. The mean offset is
-    removed so the overall sky level is unchanged.
+    coarse grid of the given width. The model is a constant per visit
+    (order=0) or a plane (order=1). It is first solved directly by weighted
+    least squares (each pixel's sky is a free parameter, eliminated in the
+    normal equations), which removes offsets shared by large groups of visits
+    that local updates are slow to correct. The constant terms are then
+    refined robustly: each iteration moves every visit halfway toward the
+    median difference from the weighted mean of the other visits that overlap
+    it. The mean of each term is removed so the overall sky is unchanged.
+
+    Returns an (n_visit, 1 + 2 * order) array of terms and each visit's frame
+    (x center, y center, scale) in coarse pixels; see _basis.
     """
-    offsets = np.zeros(len(samples))
+    K = 1 + 2 * order
+    frames = []
+    for idx, _, _ in samples:
+        if idx.size:
+            x, y = idx % width, idx // width
+            frames.append((x.mean(), y.mean(), max(x.std(), y.std(), 1.)))
+        else:
+            frames.append((0., 0., 1.))
+    terms = np.zeros((len(samples), K))
     if len(samples) < 2:
-        return offsets
+        return terms, frames
     size = 1 + max((int(idx.max()) for idx, _, _ in samples if idx.size), default=0)
     weight = np.zeros(size)
     for idx, _, wts in samples:
@@ -354,26 +401,28 @@ def _match_offsets(samples, steps, tolerance):
     # Only visits that overlap others are matched; the rest keep their level.
     linked = np.array([overlap.sum() >= 25 for overlap in overlaps])
     if linked.sum() < 2:
-        return offsets
+        return terms, frames
     counts = np.array([idx.size for idx, _, _ in samples], dtype=float)
-    offsets = _solve_offsets(samples, overlaps, linked, weight, size, counts)
+    terms = _solve_offsets(samples, overlaps, linked, weight, size, counts, width, frames, K)
+    models = [terms[v] @ _basis(idx, width, frames[v], K) for v, (idx, _, _) in enumerate(samples)]
     for _ in range(steps):
         signal = np.zeros(size)
-        for (idx, values, wts), offset in zip(samples, offsets):
-            signal += np.bincount(idx, wts * (values - offset), minlength=size)
-        update = np.zeros_like(offsets)
-        for v, ((idx, values, wts), offset, overlap) in enumerate(zip(samples, offsets,
-                                                                    overlaps)):
+        for (idx, values, wts), model in zip(samples, models):
+            signal += np.bincount(idx, wts * (values - model), minlength=size)
+        update = np.zeros(len(samples))
+        for v, ((idx, values, wts), model, overlap) in enumerate(zip(samples, models,
+                                                                   overlaps)):
             if not linked[v]:
                 continue
             others = weight[idx][overlap] - wts[overlap]
-            reference = (signal[idx][overlap] - (wts * (values - offset))[overlap]) / others
-            update[v] = .5 * np.median(values[overlap] - offset - reference)
+            reference = (signal[idx][overlap] - (wts * (values - model))[overlap]) / others
+            update[v] = .5 * np.median((values - model)[overlap] - reference)
         update[linked] -= np.average(update[linked], weights=counts[linked])
-        offsets += update
+        terms[:, 0] += update
+        models = [model + u for model, u in zip(models, update)]
         if np.max(np.abs(update)) < tolerance:
             break
-    return offsets
+    return terms, frames
 
 
 def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear',
@@ -382,7 +431,7 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
           flux_scales=None, subtract_sky=False, sky_box_size=None,
           reject_outliers=False, outlier_nsigma=5., outlier_fraction=2.,
           outlier_grow=2, outlier_sides='positive', outlier_smooth=0, trail_grow=0,
-          match_background=False,
+          match_background=False, match_order=0,
           match_binning=8, match_iterations=30, return_coverage=False,
           return_rejected=False, return_offsets=False, max_pixels=50_000_000):
     """Stack Prometheus CCDData images or FITS paths using a celestial WCS.
@@ -435,17 +484,23 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
     Set match_background=True to remove a constant offset from each visit so
     that overlapping visits agree, which removes seams between detectors and
     exposures. The visits are resampled onto a grid binned by match_binning
-    pixels, and the offsets are solved iteratively from the median difference
-    between each visit and the others that overlap it (at most
-    match_iterations steps). The mean offset is zero, so the overall sky
-    level is kept; combine with subtract_sky to set it. Matching reads every
-    visit once more.
+    pixels. The offsets are solved directly by robust weighted least squares,
+    with each pixel's sky a free parameter, then refined from the median
+    difference between each visit and the others that overlap it (at most
+    match_iterations steps). Set match_order=1 to fit a plane to each visit
+    instead of a constant, which also removes gradients within a detector,
+    such as scattered light; poorly constrained slopes are damped toward zero.
+    The mean of each term over the visits is zero, so the overall sky level
+    is kept; combine with subtract_sky to set it. Matching reads every visit
+    once more.
 
     Returns a CCDData with propagated errors and a mask for zero coverage.
     Set return_coverage=True to also receive the count of contributing
     exposures, return_rejected=True for the count of rejected visit pixels,
     and return_offsets=True for the background offset removed from each
-    input exposure (in output units), in that order after the stack.
+    input exposure (in output units), in that order after the stack. With
+    match_order=1 the offsets are an (n, 3) array: the level at the visit's
+    center and its slopes per output pixel in x and y.
     Resampling preserves surface brightness and propagates diagonal variances.
     """
     exposures = list(exposures)
@@ -468,6 +523,8 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
         _mesh_size(sky_box_size)
     if match_background and not (index(match_binning) >= 1 and index(match_iterations) >= 1):
         raise ValueError('match_binning and match_iterations must be positive integers')
+    if match_order not in (0, 1):
+        raise ValueError('match_order must be 0 (constant) or 1 (plane)')
     n = len(exposures)
     weights = np.ones(n) if weights is None else np.asarray(weights, dtype=float)
     scales = np.ones(n) if flux_scales is None else np.asarray(flux_scales, dtype=float)
@@ -522,9 +579,9 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
                     [np.full(shape, np.inf, dtype=np.float32), np.zeros(shape, np.float32),
                      np.zeros(shape, np.float32)]]
     unit = None
-    offsets = np.zeros(n)
+    offsets = np.zeros(n) if match_order == 0 else np.zeros((n, 3))
+    step = index(match_binning) if match_background else 1
     if match_background and len(visits) > 1:
-        step = index(match_binning)
         coarse = grid.slice((np.s_[::step], np.s_[::step]))
         coarse_shape = tuple(-(-axis // step) for axis in shape)
         samples, noises = [], []
@@ -546,10 +603,17 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
             samples.append(tuple(np.concatenate(a) if a else np.empty(0, dtype)
                                  for a, dtype in ((idx, np.int64), (vals, float), (wts, float))))
         tolerance = 1.e-3 * (np.median(np.concatenate(noises)) if noises else 1.)
-        for visit, offset in zip(visits, _match_offsets(samples, index(match_iterations),
-                                                        tolerance)):
-            visit[4] = offset
-            offsets[visit[5]] = offset
+        terms, frames = _match_offsets(samples, index(match_iterations), tolerance,
+                                       coarse_shape[1], match_order)
+        for visit, term, frame in zip(visits, terms, frames):
+            if match_order == 0:
+                visit[4] = term[0]
+                offsets[visit[5]] = term[0]
+            else:
+                visit[4] = (term, frame)
+                # level at the visit's center and slopes per output pixel in x and y
+                offsets[visit[5]] = (term[0], term[1] / (frame[2] * step),
+                                     term[2] / (frame[2] * step))
         del samples
 
     def contributions():
@@ -560,7 +624,15 @@ def coadd(exposures, *, method='ivar', projection='spline', resampling='bilinear
             for dst, usable, values, noise in _visit_tiles(image, data, variance, grid, tile,
                                                            projection, resample):
                 coefficient = weight / noise if method == 'ivar' else np.full(len(values), weight)
-                yield dst, usable, values - offset, noise, coefficient
+                if isinstance(offset, tuple):
+                    # A plane: evaluate it at each output pixel, in coarse-grid units.
+                    term, (cx, cy, s) = offset
+                    rows, cols = np.nonzero(usable)
+                    model = (term[0] + term[1] * ((cols + dst[1].start) / step - cx) / s
+                             + term[2] * ((rows + dst[0].start) / step - cy) / s)
+                    yield dst, usable, values - model, noise, coefficient
+                else:
+                    yield dst, usable, values - offset, noise, coefficient
 
     def accumulate(dst, where, values, noise, coefficient):
         planes[0][dst][where] += coefficient * values

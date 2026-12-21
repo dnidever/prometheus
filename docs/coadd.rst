@@ -93,12 +93,25 @@ leaves seams in the stack. Set ``match_background=True`` to remove one
 constant offset per visit so that overlapping visits agree. Each visit is
 resampled once more, with bilinear interpolation, onto a grid binned by
 ``match_binning`` pixels (default 8). The offsets are then solved in
-memory: each step moves every visit halfway toward the median difference
-from the weighted mean of the other visits that overlap it, for at most
+memory. A robust weighted least-squares solve, with each binned pixel's
+sky as a free parameter, finds all offsets at once. Each refinement step
+then moves every visit halfway toward the median difference from the
+weighted mean of the other visits that overlap it, for at most
 ``match_iterations`` steps. The offsets average to zero, weighted by
 footprint, so the overall sky level is kept. Set it with ``subtract_sky``
 first. ``return_offsets=True`` returns the offset removed from each input
 exposure, in output units, after any coverage and rejection maps.
+
+Set ``match_order=1`` to fit a plane to each visit instead of a constant.
+This also removes gradients within a detector, such as scattered light from
+a bright source just off the chip, which a constant leaves behind (and
+which outlier rejection would otherwise partly reject). Slopes that the
+overlaps constrain poorly, for example along a narrow overlap strip, are
+damped toward zero. Only differences between visits are measured, so a
+slope common to every visit stays in the stack, like the overall sky level.
+With ``match_order=1``, ``return_offsets=True`` gives an ``(n, 3)`` array:
+each visit's level at its center and its slopes per output pixel in x and
+y.
 
 Matching only works where visits overlap. Visits that share no sky with
 the others keep their own level. For a galaxy that fills a detector, a
