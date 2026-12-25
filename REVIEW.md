@@ -136,10 +136,19 @@ Severity scale:
 - `span` is the largest |t − refepoch| over all exposures, not over each source's own epochs. This is conservative, so it is fine.
 - Not a bug, but it matters for the paper text: frozen sources are not re-centred when their neighbours change later. The final pass refits only fluxes. The paper's description at line 376 is accurate.
 
-### 14. `update_object` Cholesky can still raise. Low.
-- Code: `forced.py:698`.
-- `_valid_covariance` checks `xx*yy > xy²`. A barely positive determinant can still make `np.linalg.cholesky` raise `LinAlgError`, which kills the run.
-- Proposed fix: require a relative margin, for example `xx*yy - xy² > 1e-12*xx*yy`, or use `eigh` with a floor.
+### 14. `update_object` Cholesky raises on degenerate covariances. Critical, fixed.
+- Code: `forced.py:631`, `:698`.
+- This crashed the real LMC forced run after 74 min: `numpy.linalg.LinAlgError: Matrix is not positive definite` from `forced.py:698`. It used 40 DECam r-band cutouts with polynomial projection, `fitpm=True` and centroid weighting.
+- Cause: `_valid_covariance` accepted any matrix with `xx*yy > xy²`. That test passes for matrices that are singular to double precision, for example xx=2.4986, xy=7.7553, yy=24.071, correlation 1.0, which `cholesky` rejects. It also passes when `xx*yy` overflows to inf.
+  - One such visit made the whole run fail.
+  - Likely sources are edge or masked stars and very faint stars with nearly degenerate centroid directions.
+- Fix:
+  - `_valid_covariance` now requires finite entries, positive variances and |correlation| < 1 − 1e-8. The test is scale free and cannot overflow. Visits that fail it are dropped from the GLS.
+  - The GLS and S/N fits are now helpers (`_gls_astrometry`, `_snr_astrometry`) that return None instead of raising on `LinAlgError` or a non-finite solution.
+  - The order per source is: GLS on the usable covariances, then flux S/N weights, then no update.
+  - New `astrom_flag` column: 0 = fitted with the requested weighting, 1 = S/N fallback, 2 = not updated.
+  - When the flag is 2, the previous position and motion are kept, `pm_fitted=False`, and the error columns, `astrom_rchisq` and `astrom_ndof` are NaN or 0. In every case the reported errors come from the estimator that was actually used.
+- Tests: `test_update_object_survives_degenerate_visit_covariance` (unit-correlation, overflow, zero and NaN covariances) and `test_update_object_falls_back_to_snr_then_keeps_position`. The unit-correlation matrix raises `LinAlgError` with the old check.
 
 ### 15. Coadd inverse-variance weights depend on the resampling phase. Medium (methods).
 - Code: `coadd.py:626`.

@@ -154,3 +154,75 @@ def test_jac_solve_uses_inverse_variance_weights(method):
     expected = np.linalg.solve(jac.T @ (ivar[:, None] * jac), jac.T @ (ivar * resid))
     np.testing.assert_allclose(leastsquares.jac_solve(jac, resid, method=method, weight=ivar),
                                expected, rtol=1e-9, atol=1e-12)
+
+
+def _astrometry_inputs(cov_ee, cov_en, cov_nn, amp_error=None):
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    from astropy.time import Time
+    epoch = Time('2022-01-01')
+    years = np.array([-2., -1., 0., 1., 2.])
+    motion = np.array([12., -9.])
+    center = SkyCoord(76.1, -69.3, unit='deg')
+    offsets = years[:, None] * motion + [30., -20.]
+    visits = center.spherical_offsets_by(offsets[:, 0] * u.mas, offsets[:, 1] * u.mas)
+    meas = Table(dict(
+        npix=np.full(5, 15), amp=np.full(5, 100.),
+        amp_error=np.ones(5) if amp_error is None else amp_error,
+        ra=visits.ra.deg, dec=visits.dec.deg, dra=np.zeros(5), ddec=np.zeros(5),
+        objindex=np.zeros(5, dtype=int), jd=epoch.jd + 365.25 * years,
+        chisq=np.ones(5), cov_east_east=cov_ee, cov_east_north=cov_en,
+        cov_north_north=cov_nn))
+    obj = Table(dict(cenra=[center.ra.deg], cendec=[center.dec.deg],
+                     cenpmra=[0.], cenpmdec=[0.], pm_fitted=[False], chisq=[0.]))
+    return obj, meas, epoch, motion
+
+
+@pytest.mark.parametrize('bad', [
+    # Correlation 1 to double precision: passes xx*yy > xy**2, yet
+    # np.linalg.cholesky raises "Matrix is not positive definite".
+    (2.498590729591245, 7.755261509805693, 24.071201567018104),
+    # xx*yy overflows to inf, which the old check accepted.
+    (1.2043129552710198e+238, 1.087386047503691e+144, 9.818115890313652e+49),
+    # Zero and NaN entries.
+    (0.0, 0.0, 1.0),
+    (np.nan, 0.0, 1.0),
+], ids=['unit-correlation', 'overflow', 'zero', 'nan'])
+def test_update_object_survives_degenerate_visit_covariance(bad):
+    good = (1.0, 0.5, 2.0)
+    cov = [np.array([good[k]] * 4 + [bad[k]]) for k in range(3)]
+    obj, meas, epoch, motion = _astrometry_inputs(*cov)
+    forced.update_object(obj, meas, [np.arange(5)], epoch, fitpm=True, weighting='centroid')
+    # The degenerate visit is dropped; the other four still give a GLS fit.
+    assert obj['astrom_flag'][0] == forced.ASTROM_FIT
+    assert obj['pm_fitted'][0]
+    np.testing.assert_allclose([obj['cenpmra'][0], obj['cenpmdec'][0]], motion, atol=0.05)
+    assert np.isfinite(obj['cenpmraerr'][0]) and obj['astrom_ndof'][0] == 4
+
+
+def test_update_object_falls_back_to_snr_then_keeps_position(monkeypatch):
+    # All covariances singular (perfectly correlated): fall back to S/N weights.
+    obj, meas, epoch, motion = _astrometry_inputs(np.ones(5), np.ones(5), np.ones(5))
+    forced.update_object(obj, meas, [np.arange(5)], epoch, fitpm=True, weighting='centroid')
+    assert obj['astrom_flag'][0] == forced.ASTROM_SNR_FALLBACK
+    assert obj['pm_fitted'][0]
+    np.testing.assert_allclose([obj['cenpmra'][0], obj['cenpmdec'][0]], motion, atol=0.05)
+
+    # The Cholesky factor itself fails and there are no S/N weights: keep the
+    # previous position and motion, report no errors and flag the source.
+    obj, meas, epoch, _ = _astrometry_inputs(np.ones(5), np.full(5, .5), np.full(5, 2.),
+                                             amp_error=np.full(5, np.nan))
+    obj['cenpmra'][0] = 3.0
+    before = (obj['cenra'][0], obj['cendec'][0])
+
+    def broken(*args, **kwargs):
+        raise np.linalg.LinAlgError('Matrix is not positive definite')
+
+    monkeypatch.setattr(np.linalg, 'cholesky', broken)
+    forced.update_object(obj, meas, [np.arange(5)], epoch, fitpm=True, weighting='centroid')
+    assert obj['astrom_flag'][0] == forced.ASTROM_NOT_UPDATED
+    assert not obj['pm_fitted'][0]
+    assert (obj['cenra'][0], obj['cendec'][0]) == before and obj['cenpmra'][0] == 3.0
+    for name in ('cenraerr', 'cendecerr', 'cenpmraerr', 'cenpmdecerr', 'astrom_rchisq'):
+        assert np.isnan(obj[name][0])

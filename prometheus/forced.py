@@ -32,6 +32,10 @@ except ImportError:
 _PIXEL_COVARIANCE = ('cov_xx', 'cov_xy', 'cov_yy')
 _SKY_COVARIANCE = ('cov_east_east', 'cov_east_north', 'cov_north_north')
 _MAG_PER_LN = 2.5 / np.log(10)
+# astrom_flag values in the object table.
+ASTROM_FIT = 0             # fitted with the requested weighting
+ASTROM_SNR_FALLBACK = 1    # centroid covariances unusable; flux S/N weights used
+ASTROM_NOT_UPDATED = 2     # no usable visits; previous position and motion kept
 _ASTROMETRY_ERRORS = ('cenraerr', 'cendecerr', 'cenpmraerr', 'cenpmdecerr')
 
 
@@ -236,6 +240,7 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
         objtab[name] = np.nan
     objtab['astrom_rchisq'] = np.nan
     objtab['astrom_ndof'] = 0
+    objtab['astrom_flag'] = ASTROM_NOT_UPDATED
     objtab['chisq'] = np.nan
     
     # Initial master list coordinates
@@ -628,10 +633,84 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     return out,resid
 
 
+# Largest |correlation| accepted for a 2x2 centroid covariance. Closer to 1,
+# the matrix is numerically singular and its Cholesky factor can fail.
+_MAX_CORRELATION = 1 - 1e-8
+
+
 def _valid_covariance(covariance):
+    """True where a 2x2 covariance is finite and safely positive definite.
+
+    Uses the correlation coefficient, which is scale free and avoids the
+    overflow of xx*yy for very large variances.
+    """
+    covariance = np.asarray(covariance, dtype=float)
     xx, xy, yy = covariance[:, 0, 0], covariance[:, 0, 1], covariance[:, 1, 1]
-    return (np.isfinite(covariance).all(axis=(1, 2)) & (xx > 0) & (yy > 0)
-            & (xx * yy > xy**2))
+    good = (np.isfinite(covariance).all(axis=(1, 2)) & (xx > 0) & (yy > 0)
+            & np.isfinite(np.sqrt(np.abs(xx))) & np.isfinite(np.sqrt(np.abs(yy))))
+    # Symmetric input only; _covariance_matrix guarantees this for packed values.
+    good &= covariance[:, 1, 0] == xy
+    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        corr = np.where(good, xy / (np.sqrt(np.where(good, xx, 1.0))
+                                    * np.sqrt(np.where(good, yy, 1.0))), np.inf)
+    return good & (np.abs(corr) < _MAX_CORRELATION)
+
+
+def _gls_astrometry(offsets, years, cov, use_motion):
+    """Generalized least-squares position (and motion) from visit covariances.
+
+    Returns (position, motion, fit_cov, ndof, rchisq), or None if the
+    covariances cannot be factored or the solution is not finite.
+    """
+    basis = np.broadcast_to(np.eye(2), (len(offsets), 2, 2))
+    if use_motion:
+        basis = np.concatenate((basis, years[:, None, None] * basis), axis=2)
+    try:
+        chol = np.linalg.cholesky(cov)
+        design = np.linalg.solve(chol, basis).reshape(-1, basis.shape[-1])
+        target = np.linalg.solve(chol, offsets[:, :, None]).ravel()
+        fit = np.linalg.lstsq(design, target, rcond=None)[0]
+        # Formal GLS covariance from the per-visit centroid covariances.
+        # astrom_rchisq reports how well those covariances describe the
+        # scatter; multiply the variances by it to get empirical errors.
+        fit_cov = np.linalg.pinv(design.T @ design)
+    except np.linalg.LinAlgError:
+        return None
+    if not (np.all(np.isfinite(fit)) and np.all(np.isfinite(np.diag(fit_cov)))):
+        return None
+    ndof = design.shape[0] - design.shape[1]
+    rchisq = (np.sum((target - design @ fit)**2) / ndof) if ndof > 0 else np.nan
+    motion = fit[2:] if use_motion else np.zeros(2)
+    return fit[:2], motion, fit_cov, ndof, rchisq
+
+
+def _snr_astrometry(offsets, years, weight, use_motion):
+    """Weighted least squares with relative (flux S/N) weights.
+
+    The weights carry no absolute scale, so the covariance is scaled by
+    the residual scatter on each axis. Returns None if not finite.
+    """
+    design = np.ones((len(offsets), 1))
+    if use_motion:
+        design = np.column_stack((design, years))
+    scale = np.sqrt(weight)
+    wdesign = design * scale[:, None]
+    try:
+        coeffs = np.linalg.lstsq(wdesign, offsets * scale[:, None], rcond=None)[0]
+        unit_cov = np.linalg.pinv(wdesign.T @ wdesign)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(coeffs)):
+        return None
+    ndof = 2 * (len(offsets) - design.shape[1])
+    resid = (offsets - design @ coeffs) * scale[:, None]
+    # Scatter per axis (east, north), since the two can differ.
+    axis_rchisq = (np.sum(resid**2, axis=0) / (ndof // 2) if ndof > 0
+                   else np.full(2, np.nan))
+    # Same model for east and north: interleave to [e, n, mu_e, mu_n].
+    fit_cov = np.kron(unit_cov, np.diag(axis_rchisq))
+    motion = coeffs[1] if use_motion else np.zeros(2)
+    return coeffs[0], motion, fit_cov, ndof, np.mean(axis_rchisq)
 
 
 def _sky_centroid_covariance(wcs, projection, x, y, dec, covariance):
@@ -678,6 +757,14 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
             objtab[name] = np.nan
     if 'astrom_ndof' not in objtab.colnames:
         objtab['astrom_ndof'] = 0
+    if 'astrom_flag' not in objtab.colnames:
+        objtab['astrom_flag'] = ASTROM_NOT_UPDATED
+
+    def motion_allowed(rows):
+        times = dates[rows]
+        return bool(fitpm and len(np.unique(times)) >= minfitpm
+                    and np.ptp(times) >= mindeltat)
+
     if not np.any(valid):
         return objtab
 
@@ -702,53 +789,35 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
         indices = objindex[i]
         indices = np.asarray(indices, dtype=int)
         indices = indices[valid[indices]]
-        if not indices.size:
-            continue
-
-        objtab['chisq'][i] = np.mean(chisq[indices])
+        if indices.size:
+            objtab['chisq'][i] = np.mean(chisq[indices])
         measured = indices[has_covariance[indices]]
-        centroid_weighted = measured.size > 0
-        if centroid_weighted:
-            indices = measured
-        times = dates[indices]
-        use_motion = (fitpm and len(np.unique(times)) >= minfitpm
-                      and np.ptp(times) >= mindeltat)
-        if centroid_weighted:
-            # Whiten both coordinates together, retaining the east–north covariance.
-            basis = np.broadcast_to(np.eye(2), (len(indices), 2, 2))
-            if use_motion:
-                basis = np.concatenate((basis, years[indices, None, None] * basis), axis=2)
-            chol = np.linalg.cholesky(cov[indices])
-            design = np.linalg.solve(chol, basis).reshape(-1, basis.shape[-1])
-            target = np.linalg.solve(chol, offsets[indices, :, None]).ravel()
-            fit = np.linalg.lstsq(design, target, rcond=None)[0]
-            position = fit[:2]
-            motion = fit[2:] if use_motion else (0.0, 0.0)
-            # Formal GLS covariance from the per-visit centroid covariances.
-            # astrom_rchisq reports how well those covariances describe the
-            # scatter; multiply the variances by it to get empirical errors.
-            fit_cov = np.linalg.pinv(design.T @ design)
-            ndof = design.shape[0] - design.shape[1]
-            rchisq = (np.sum((target - design @ fit)**2) / ndof) if ndof > 0 else np.nan
-        else:
-            # Flux-S/N weights are relative, so scale the covariance by the scatter.
-            design = np.ones((indices.size, 1))
-            if use_motion:
-                design = np.column_stack((design, years[indices]))
-            scale = np.sqrt(weight[indices])
-            wdesign = design * scale[:, None]
-            coeffs = np.linalg.lstsq(wdesign, offsets[indices] * scale[:, None], rcond=None)[0]
-            position = coeffs[0]
-            motion = coeffs[1] if use_motion else (0.0, 0.0)
-            ndof = 2 * (indices.size - design.shape[1])
-            resid = (offsets[indices] - design @ coeffs) * scale[:, None]
-            # Scatter per axis (east, north), since the two can differ.
-            axis_rchisq = (np.sum(resid**2, axis=0) / (ndof // 2) if ndof > 0
-                           else np.full(2, np.nan))
-            rchisq = np.mean(axis_rchisq)
-            unit_cov = np.linalg.pinv(wdesign.T @ wdesign)
-            # Same model for east and north: interleave to [e, n, mu_e, mu_n].
-            fit_cov = np.kron(unit_cov, np.diag(axis_rchisq))
+        snr_indices = indices[use_snr[indices]]
+        result = None
+        flag = ASTROM_FIT
+        if measured.size:
+            use_motion = motion_allowed(measured)
+            result = _gls_astrometry(offsets[measured], years[measured],
+                                     cov[measured], use_motion)
+        if result is None and snr_indices.size:
+            # No usable centroid covariance (or it could not be factored):
+            # fall back to flux S/N weights for this source.
+            if weighting == 'centroid':
+                flag = ASTROM_SNR_FALLBACK
+            use_motion = motion_allowed(snr_indices)
+            result = _snr_astrometry(offsets[snr_indices], years[snr_indices],
+                                     weight[snr_indices], use_motion)
+        if result is None:
+            # Nothing usable: keep the previous position and motion, report
+            # no uncertainties and leave the source out of this update.
+            objtab['astrom_flag'][i] = ASTROM_NOT_UPDATED
+            objtab['pm_fitted'][i] = False
+            for name in (*_ASTROMETRY_ERRORS, 'astrom_rchisq'):
+                objtab[name][i] = np.nan
+            objtab['astrom_ndof'][i] = 0
+            continue
+        position, motion, fit_cov, ndof, rchisq = result
+        objtab['astrom_flag'][i] = flag
 
         errors = np.sqrt(np.diag(fit_cov))
         objtab['cenraerr'][i], objtab['cendecerr'][i] = errors[:2]
