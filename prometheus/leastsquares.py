@@ -9,6 +9,7 @@ __version__ = '20210908'  # yyyymmdd
 
 
 import sys
+import warnings
 import numpy as np
 import scipy
 
@@ -39,9 +40,13 @@ def inverse(a):
         a[badpar,badpar] = 1e10
     try:
         ainv = np.linalg.inv(a)
-    except:
-        print('inverse problem')
-        import pdb; pdb.set_trace()
+    except np.linalg.LinAlgError:
+        # Exactly singular (e.g. degenerate centroid columns or duplicated
+        # sources). Use the Moore-Penrose pseudo-inverse, which zeroes the
+        # unconstrained directions, instead of stopping the run.
+        warnings.warn('Singular matrix in leastsquares.inverse; using the pseudo-inverse',
+                      RuntimeWarning, stacklevel=2)
+        ainv = np.linalg.pinv(a)
     # Fix values
     a[badpar,badpar] = 0  # put values back
     ainv[badpar,badpar] = 0
@@ -214,7 +219,7 @@ def lsq_solve(xdata,data,jac,initpar,error=None,method='qr',model=None,
         maxpercdiff = np.max(percdiff)
                 
         if verbose:
-            print('N = '+str(ount))
+            print('N = '+str(count))
             print('bestpars = '+str(bestpar))
             print('dbeta = '+str(dbeta))
                 
@@ -427,7 +432,7 @@ def kkt_jac_solve(jac,resid,weight=None,maxiter=None):
         b = np.dot(wjac.T,resid*weight)        
 
     # Use KKT method
-    x = scipy.optimize.nnls(A,b,maxiter=maxiter)
+    x, _ = scipy.optimize.nnls(A,b,maxiter=maxiter)
 
     return x
 

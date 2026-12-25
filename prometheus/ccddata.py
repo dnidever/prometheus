@@ -579,11 +579,9 @@ class CCDData(CCD):
                     new._y = None
             # 2-D output
             else:
-                try:
-                    new._bbox = BoundingBox(newx[0],newx[-1]+1,newy[0],newy[-1]+1)
-                except:
-                    print('slicing problem')
-                    import pdb; pdb.set_trace()
+                if len(newx)==0 or len(newy)==0:
+                    raise IndexError('CCDData slice selects no pixels')
+                new._bbox = BoundingBox(newx[0],newx[-1]+1,newy[0],newy[-1]+1)
                 
                 new._x = newx
                 new._y = newy

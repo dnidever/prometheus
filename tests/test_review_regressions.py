@@ -1,0 +1,145 @@
+"""Regression tests for bugs found in the v2.2.6 review (see REVIEW.md)."""
+import numpy as np
+import pytest
+
+from prometheus import forced, leastsquares
+from test_forced_multi_epoch import make_mock_exposures
+
+
+def test_affine_projection_survives_frozen_sources(tmp_path, monkeypatch):
+    from prometheus._forced_wcs import project_forced_coordinates
+    if project_forced_coordinates is None:
+        pytest.skip("Native WCS evaluation is unavailable")
+    files, master, epoch, *_ = make_mock_exposures(tmp_path, False)
+    fit_exposure = forced._fit_exposure
+
+    def keep_one_active(info, store, index, objects, rows, refepoch, *, recenter, **kwargs):
+        fit_exposure(info, store, index, objects, rows, refepoch, recenter=recenter, **kwargs)
+        if recenter:
+            rows['damp'][rows['objindex'] == 0] = np.inf
+
+    monkeypatch.setattr(forced, '_fit_exposure', keep_one_active)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=12)
+    affine, affine_meas = forced.forced(files, projection_mode='affine', **options)
+    exact, exact_meas = forced.forced(files, **options)
+    assert affine.meta['projection_exposures'] == len(files)
+    for column in ('cenra', 'cendec'):
+        np.testing.assert_allclose(affine[column], exact[column], atol=1e-7)
+    np.testing.assert_allclose(affine_meas['flux'], exact_meas['flux'], rtol=1e-3)
+
+
+def test_inverse_of_singular_matrix_warns_instead_of_debugger():
+    # Two identical columns: J^T J is exactly singular but has no zero diagonal.
+    hess = np.array([[2.0, 2.0, 0.0], [2.0, 2.0, 0.0], [0.0, 0.0, 3.0]])
+    with pytest.warns(RuntimeWarning, match='pseudo-inverse'):
+        inv = leastsquares.inverse(hess.copy())
+    np.testing.assert_allclose(inv, np.linalg.pinv(hess))
+    jac = np.array([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])
+    with pytest.warns(RuntimeWarning):
+        cov = leastsquares.jac_covariance(jac, np.array([0.1, -0.1, 0.05]))
+    assert np.all(np.isfinite(cov))
+
+
+def test_ccddata_empty_slice_raises():
+    from prometheus.ccddata import CCDData
+    image = CCDData(np.ones((10, 12)), error=np.ones((10, 12)))
+    with pytest.raises(IndexError):
+        image[20:30, 0:5]
+
+
+def _rewrite(path, data=None, error=None):
+    from astropy.io import fits
+    with fits.open(path) as hdus:
+        image = hdus[0].data.astype(float) if data is None else data
+        noise = hdus[1].data.astype(float) if error is None else error
+        header = hdus[0].header
+    fits.HDUList([fits.PrimaryHDU(image, header), fits.ImageHDU(noise)]).writeto(
+        path, overwrite=True)
+
+
+def test_forced_flux_ignores_dead_pixels(tmp_path):
+    from astropy.io import fits
+    files, master, epoch, years, truth, pm, pixels, expected_amp = make_mock_exposures(tmp_path)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=8)
+    _, clean = forced.forced(files, **options)
+    # Kill a 3x3 patch beside the core of source 2 in exposure 0: zero data
+    # and infinite error, as a dead or masked region would appear.
+    with fits.open(files[0]) as hdus:
+        data, error = hdus[0].data.astype(float), hdus[1].data.astype(float)
+    x, y = np.rint(pixels[2]).astype(int)
+    data[y - 1:y + 2, x + 1:x + 4] = 0.0
+    error[y - 1:y + 2, x + 1:x + 4] = np.inf
+    _rewrite(files[0], data, error)
+    _, damaged = forced.forced(files, **options)
+    row = (damaged['imindex'] == 0) & (damaged['objindex'] == 2)
+    np.testing.assert_allclose(damaged['flux'][row], clean['flux'][row], rtol=0.03)
+
+
+def test_forced_is_invariant_to_image_units(tmp_path):
+    from astropy.io import fits
+    files, master, epoch, *_ = make_mock_exposures(tmp_path)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=8)
+    counts, counts_meas = forced.forced(files, **options)
+    scale = 1e-3   # e.g. counts -> calibrated flux units with sigma << 1
+    for file in files:
+        with fits.open(file) as hdus:
+            data, error = hdus[0].data.astype(float), hdus[1].data.astype(float)
+        _rewrite(file, data * scale, error * scale)
+        # The companion PSF/catalog amplitudes only seed the fit.
+    scaled, scaled_meas = forced.forced(files, **options)
+    for column in ('cenra', 'cendec'):
+        np.testing.assert_allclose(scaled[column], counts[column], rtol=0, atol=1e-8)
+    np.testing.assert_allclose(scaled_meas['flux'], counts_meas['flux'] * scale, rtol=2e-3)
+    np.testing.assert_allclose(scaled_meas['fluxerr'], counts_meas['fluxerr'] * scale, rtol=2e-3)
+
+
+@pytest.mark.parametrize('weighting', ['centroid', 'snr'])
+def test_proper_motion_uncertainties_are_calibrated(weighting):
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    from astropy.time import Time
+    rng = np.random.default_rng(5)
+    epoch = Time('2022-01-01')
+    years = np.linspace(-5, 5, 12)
+    sigma = np.array([3.0, 5.0])   # mas, east and north per visit
+    center = SkyCoord(76.1, -69.3, unit='deg')
+    pulls = []
+    for trial in range(300):
+        motion = rng.normal(0, 5, 2)
+        offsets = years[:, None] * motion + rng.normal(0, 1, (12, 2)) * sigma
+        visits = center.spherical_offsets_by(offsets[:, 0] * u.mas, offsets[:, 1] * u.mas)
+        meas = Table(dict(
+            npix=np.full(12, 15), amp=np.full(12, 100.), amp_error=np.ones(12),
+            ra=visits.ra.deg, dec=visits.dec.deg, dra=np.zeros(12), ddec=np.zeros(12),
+            objindex=np.zeros(12, dtype=int), jd=epoch.jd + 365.25 * years,
+            chisq=np.ones(12), cov_east_east=np.full(12, sigma[0]**2),
+            cov_east_north=np.zeros(12), cov_north_north=np.full(12, sigma[1]**2)))
+        obj = Table(dict(cenra=[center.ra.deg], cendec=[center.dec.deg],
+                         cenpmra=[0.], cenpmdec=[0.], pm_fitted=[False], chisq=[0.]))
+        forced.update_object(obj, meas, [np.arange(12)], epoch, fitpm=True,
+                             weighting=weighting)
+        err = np.array([obj['cenpmraerr'][0], obj['cenpmdecerr'][0]])
+        assert np.all(np.isfinite(err)) and np.all(err > 0)
+        pulls.append((np.array([obj['cenpmra'][0], obj['cenpmdec'][0]]) - motion) / err)
+    pulls = np.array(pulls)
+    # Unit-variance pulls (snr weighting estimates the scatter, so allow more slack).
+    np.testing.assert_allclose(pulls.std(axis=0), 1.0, atol=0.12)
+
+
+def test_average_photometry_is_flux_weighted_mean():
+    from astropy.table import Table
+    mags = np.array([20.0, 21.0, 20.5])
+    magerr = np.array([0.02, 0.05, 0.03])
+    meas = Table(dict(objid=[1, 1, 1], mag=mags, magerr=magerr))
+    objects = Table(dict(objid=[1]))
+    info = [dict(filter='r', startmeas=k, nmeas=1) for k in range(3)]
+    out = forced.average_photometry(objects, meas, [np.arange(3)], info)
+    flux = 10**(-0.4 * mags)
+    ferr = flux * magerr / 1.0857362
+    w = 1 / ferr**2
+    mean = np.sum(w * flux) / np.sum(w)
+    np.testing.assert_allclose(out['rmag'][0], -2.5 * np.log10(mean), atol=1e-10)
+    np.testing.assert_allclose(out['rmagerr'][0], 1.0857362 * np.sqrt(1 / w.sum()) / mean,
+                               rtol=1e-6)
+    assert mags.min() < out['rmag'][0] < mags.max()

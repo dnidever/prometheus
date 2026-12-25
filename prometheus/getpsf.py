@@ -626,8 +626,7 @@ class PSFFitter(object):
                               np.array([np.inf,np.minimum(x0orig+2,bbox.shape[1]-1),np.minimum(y0orig+2,bbox.shape[0]-1),np.inf]))
                     # the image still has sky in it, use sky (nosky=False)
                     if np.isfinite(psf.fwhm())==False:
-                        print('nan fwhm')
-                        import pdb; pdb.set_trace()
+                        raise ValueError('PSF FWHM is not finite for parameters '+str(psf.params))
                     pars,perror,model = psf.fit(image,[amp,x0,y0],nosky=False,retpararray=True,niter=5,bounds=bounds)
                     xcen += (pars[1]-x0)
                     ycen += (pars[2]-y0)

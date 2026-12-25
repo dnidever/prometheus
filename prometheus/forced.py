@@ -31,6 +31,17 @@ except ImportError:
 
 _PIXEL_COVARIANCE = ('cov_xx', 'cov_xy', 'cov_yy')
 _SKY_COVARIANCE = ('cov_east_east', 'cov_east_north', 'cov_north_north')
+_MAG_PER_LN = 2.5 / np.log(10)
+_ASTROMETRY_ERRORS = ('cenraerr', 'cendecerr', 'cenpmraerr', 'cenpmdecerr')
+
+
+def _inverse_variance(error):
+    """Inverse variance with zero weight for non-positive or non-finite errors."""
+    error = np.asarray(error, dtype=float)
+    weights = np.zeros(error.shape)
+    good = np.isfinite(error) & (error > 0)
+    weights[good] = 1.0 / error[good]**2
+    return weights
 
 
 def _covariance_matrix(packed):
@@ -220,6 +231,11 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
     objtab['converged'] = False
     objtab['niter'] = 0
     objtab['pm_fitted'] = False
+    # Astrometric uncertainties (east/north): mas at refepoch and mas/yr.
+    for name in _ASTROMETRY_ERRORS:
+        objtab[name] = np.nan
+    objtab['astrom_rchisq'] = np.nan
+    objtab['astrom_ndof'] = 0
     objtab['chisq'] = np.nan
     
     # Initial master list coordinates
@@ -350,7 +366,7 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     flux = im.data[bbox.slices]
     weights = getattr(im, "_forced_weights", None)
     if weights is None:
-        wt = 1.0 / np.maximum(im.error[bbox.slices], 1)**2
+        wt = _inverse_variance(im.error[bbox.slices])
     else:
         wt = weights[bbox.slices]
     skyim = im.sky[bbox.slices]
@@ -406,7 +422,9 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
         f = flux.ravel()
         #e = err.ravel()
         #res = np.linalg.lstsq(np.atleast_2d(m).T,f)
-        res = optimize.nnls(np.atleast_2d(m).T,f)   # this is slightly faster than np.linalg.lstsq()
+        # Weighted, so that zero-weight (masked) pixels do not pull the flux.
+        root = np.sqrt(wt.ravel())
+        res = optimize.nnls(np.atleast_2d(m.ravel()*root).T,f*root)
         newamp = res[0][0]        
         #newamp = dln.wtslope(m,f,e)  # less accurate, but fast
         newpar = [newamp*initpar[0], initpar[1], initpar[2], 0.0]
@@ -501,7 +519,7 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
     if not stars.size:
         return out, resid
     if weights is None:
-        weights = 1.0 / np.maximum(resid.error, 1)**2
+        weights = _inverse_variance(resid.error)
     psf_type, osamp, lookup_args = native
     if old_positions is not None or len(lookup_args) > 4:
         coarse = lookup_args[:4] or (np.empty(0), 0, 0, 0.0)
@@ -655,6 +673,11 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
              & (snr_valid | has_covariance))
     if active is not None:
         valid &= active[meastab['objindex']]
+    for name in (*_ASTROMETRY_ERRORS, 'astrom_rchisq'):
+        if name not in objtab.colnames:
+            objtab[name] = np.nan
+    if 'astrom_ndof' not in objtab.colnames:
+        objtab['astrom_ndof'] = 0
     if not np.any(valid):
         return objtab
 
@@ -701,15 +724,40 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
             fit = np.linalg.lstsq(design, target, rcond=None)[0]
             position = fit[:2]
             motion = fit[2:] if use_motion else (0.0, 0.0)
-        elif use_motion:
-            design = np.column_stack((np.ones(indices.size), years[indices]))
-            scale = np.sqrt(weight[indices])
-            position, motion = np.linalg.lstsq(
-                design * scale[:, None], offsets[indices] * scale[:, None], rcond=None
-            )[0]
+            # Formal GLS covariance from the per-visit centroid covariances.
+            # astrom_rchisq reports how well those covariances describe the
+            # scatter; multiply the variances by it to get empirical errors.
+            fit_cov = np.linalg.pinv(design.T @ design)
+            ndof = design.shape[0] - design.shape[1]
+            rchisq = (np.sum((target - design @ fit)**2) / ndof) if ndof > 0 else np.nan
         else:
-            position = np.average(offsets[indices], weights=weight[indices], axis=0)
-            motion = (0.0, 0.0)
+            # Flux-S/N weights are relative, so scale the covariance by the scatter.
+            design = np.ones((indices.size, 1))
+            if use_motion:
+                design = np.column_stack((design, years[indices]))
+            scale = np.sqrt(weight[indices])
+            wdesign = design * scale[:, None]
+            coeffs = np.linalg.lstsq(wdesign, offsets[indices] * scale[:, None], rcond=None)[0]
+            position = coeffs[0]
+            motion = coeffs[1] if use_motion else (0.0, 0.0)
+            ndof = 2 * (indices.size - design.shape[1])
+            resid = (offsets[indices] - design @ coeffs) * scale[:, None]
+            # Scatter per axis (east, north), since the two can differ.
+            axis_rchisq = (np.sum(resid**2, axis=0) / (ndof // 2) if ndof > 0
+                           else np.full(2, np.nan))
+            rchisq = np.mean(axis_rchisq)
+            unit_cov = np.linalg.pinv(wdesign.T @ wdesign)
+            # Same model for east and north: interleave to [e, n, mu_e, mu_n].
+            fit_cov = np.kron(unit_cov, np.diag(axis_rchisq))
+
+        errors = np.sqrt(np.diag(fit_cov))
+        objtab['cenraerr'][i], objtab['cendecerr'][i] = errors[:2]
+        if use_motion:
+            objtab['cenpmraerr'][i], objtab['cenpmdecerr'][i] = errors[2:4]
+        else:
+            objtab['cenpmraerr'][i] = objtab['cenpmdecerr'][i] = np.nan
+        objtab['astrom_rchisq'][i] = rchisq
+        objtab['astrom_ndof'][i] = max(ndof, 0)
 
         positions[i] = position
         updated[i] = True
@@ -878,9 +926,12 @@ def average_photometry(objtab,meastab,objindex,iminfo):
         meas1 = meas1[usable]
         # Add up the flux for this filter for all usable measurements
         #   meastab has "objid" which we can use as an index into objtab and totalwt/totalfluxwt/ndet
-        totalwt[meas1['objid']-1,ufiltind] += 1.0/meas1['magerr']**2
-        totalfluxwt[meas1['objid']-1,ufiltind] += 2.5118864**meas1['mag'] * (1.0/meas1['magerr']**2)
-        ndet[meas1['objid']-1,ufiltind] += 1
+        # Inverse-variance mean in flux: f = 10**(-0.4 m), sigma_f = f*sigma_m/1.0857.
+        flux = 10.0**(-0.4*meas1['mag'])
+        fluxwt = 1.0/(flux*meas1['magerr']/_MAG_PER_LN)**2
+        np.add.at(totalwt[:,ufiltind], meas1['objid']-1, fluxwt)
+        np.add.at(totalfluxwt[:,ufiltind], meas1['objid']-1, flux*fluxwt)
+        np.add.at(ndet[:,ufiltind], meas1['objid']-1, 1)
 
     # Now average the photometry in each unique filter
     for i,f in enumerate(ufilters):
@@ -888,8 +939,8 @@ def average_photometry(objtab,meastab,objindex,iminfo):
         objtab['ndet'+f] = ndet[:,i]
         if len(ind)>0:
             newflux = totalfluxwt[ind,i]/totalwt[ind,i]
-            newmag = 2.5*np.log10(newflux) 
-            newerr = np.sqrt(1.0/totalwt[ind,i])
+            newmag = -2.5*np.log10(newflux)
+            newerr = _MAG_PER_LN*np.sqrt(1.0/totalwt[ind,i])/newflux
             objtab[f+'mag'][ind] = newmag
             objtab[f+'magerr'][ind] = newerr
 
@@ -934,12 +985,17 @@ class _ExposureStore:
             error = image.error
             image.data[:] -= image.sky
             invalid = ~np.isfinite(image.data)
+            if image.mask is not None:
+                # Bad-pixel masks (saturation, cosmetics, cosmic rays) carry
+                # no information; they must not enter the forced fits.
+                invalid |= np.asarray(image.mask) != 0
             image.data[invalid] = 0
             weights = np.array(error, dtype=np.float64, order='C', copy=True)
-            weights[invalid | ~np.isfinite(weights) | (weights <= 0)] = 1e30
-            np.maximum(weights, 1, out=weights)
+            invalid |= ~np.isfinite(weights) | (weights <= 0)
+            # Inverse variance in the image's own units; zero for unusable pixels.
             np.square(weights, out=weights)
-            np.reciprocal(weights, out=weights)
+            np.reciprocal(weights, out=weights, where=~invalid)
+            weights[invalid] = 0.0
             total_bytes = image.data.nbytes + weights.nbytes
             if self.ram_bytes + total_bytes <= self.budget_bytes:
                 # Detach the two planes from the original FITS metadata and sky.
@@ -966,17 +1022,24 @@ class _ExposureStore:
 
 
 def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
-                  projection_mode, projection_tolerance, weighting):
-    """Update one residual image and record independent centroid corrections."""
+                  projection_mode, projection_tolerance, weighting, selected=None):
+    """Update one residual image and record independent centroid corrections.
+
+    ``selected`` is the boolean mask of this exposure's measurement rows
+    being fitted, or None for all of them.
+    """
     if not len(measurements):
         return
     psf, wcs = info['psf'], info['wcs']
     with store.open(index, info) as residual:
         epoch = Time(info['jd'], format='jd')
         projection = info.get('projection') if recenter else None
+        if projection is not None:
+            # Affine projections are anchored per source; use the rows fitted.
+            projection = projection.select(selected)
         ra, dec, x, y = compute_image_coordinates(
             objects, wcs, epoch, refepoch, projection=projection)
-        if projection_mode != 'exact' and 'projection' not in info:
+        if projection_mode != 'exact' and 'projection' not in info and selected is None:
             info['projection'] = build_projection(
                 projection_mode, wcs, residual.shape, np.column_stack((x, y)),
                 projection_tolerance)
@@ -1141,7 +1204,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                               recenter=iteration > 0 and not final,
                               projection_mode=projection_mode,
                               projection_tolerance=projection_tolerance_mas,
-                              weighting=astrometry_weighting)
+                              weighting=astrometry_weighting,
+                              selected=selected)
                 if selected is not None:
                     rows[selected] = fitted
             if final:

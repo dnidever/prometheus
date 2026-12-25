@@ -552,8 +552,8 @@ class GroupFitter(object):
         if self.nfreezepars>0 and allparams is False:
             allpars = self.pars
             if len(args) != (len(self.pars)-self.nfreezepars):
-                print('problem')
-                import pdb; pdb.set_trace()
+                raise ValueError('Expected {:d} free parameters, got {:d}'.format(
+                    len(self.pars)-self.nfreezepars, len(args)))
             allpars[self.freepars] = args
         else:
             allpars = args

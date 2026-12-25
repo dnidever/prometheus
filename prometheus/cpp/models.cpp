@@ -3086,31 +3086,44 @@ py::object forced_amplitudes(
                 return py::none();
             }
         } else {
-            // The fixed-position NNLS problem has one unweighted column.
+            // The fixed-position NNLS problem has one inverse-variance-weighted
+            // column, so masked (zero-weight) pixels do not enter the flux.
             double dot = 0, norm2 = 0;
-            fit_values([&](double model, double pixel, double) {
-                dot += model * pixel;
-                norm2 += model * model;
+            fit_values([&](double model, double pixel, double wt) {
+                dot += wt * model * pixel;
+                norm2 += wt * model * model;
             });
-            if (!(norm2 > 0) || !std::isfinite(dot)) {
+            if (!std::isfinite(dot)) {
                 return py::none();
             }
-            fitted = std::max(dot / norm2, 0.0);
+            // A source whose fit pixels are all masked gets no measurement.
+            fitted = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
         }
         double chisq = 0.0, hessian = 0.0;
+        py::ssize_t usable = 0;
         fit_values([&](double model, double pixel, double wt) {
             const double error = pixel - fitted * model;
             chisq += wt * error * error;
             hessian += wt * model * model;
+            usable += wt > 0;
         });
-        if (!(hessian > 0) || !std::isfinite(chisq)) {
+        if (!std::isfinite(chisq)) {
             return py::none();
         }
+        if (!(hessian > 0)) {
+            // No weighted pixels: record an empty measurement (npix = 0).
+            for (int k = 0; k < (Recenter ? 9 : 4); ++k) {
+                out(i, k) = 0.0;
+            }
+            continue;
+        }
+        // Degrees of freedom count only pixels that carry weight.
+        const double dof = std::max<double>(usable - (Recenter ? 4 : 1), 1);
         out(i, 0) = fitted;
-        out(i, 1) = Recenter ? std::sqrt(chisq / (npix - 4) * variance_factor)
-                            : std::sqrt(chisq / (npix - 1) / hessian);
-        out(i, 2) = chisq / npix;
-        out(i, 3) = npix;
+        out(i, 1) = Recenter ? std::sqrt(chisq / dof * variance_factor)
+                            : std::sqrt(chisq / dof / hessian);
+        out(i, 2) = usable > 0 ? chisq / usable : 0.0;
+        out(i, 3) = usable;
         if constexpr (Recenter) {
             out(i, 4) = dx;
             out(i, 5) = dy;

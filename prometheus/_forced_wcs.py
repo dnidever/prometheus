@@ -31,6 +31,13 @@ class ExposureProjection:
         world = self.wcs.pixel_to_world(*pixels.T)
         return self.sky(world.ra.deg, world.dec.deg)
 
+    def select(self, rows):
+        """Return the projection for a subset of the anchored sources.
+
+        Detector-wide projections do not depend on the source list.
+        """
+        return self
+
     def to_pixels(self, ra, dec):
         sky = self.sky(ra, dec)
         pixels, valid = self.approximate_pixels(sky)
@@ -68,6 +75,22 @@ class AffineProjection(ExposureProjection):
             exact = self.exact_sky(anchors + step)
             predicted = sky + jac @ step
             self.valid &= np.linalg.norm(exact - predicted, axis=1) <= tolerance
+
+    def select(self, rows):
+        """Restrict the per-source linearizations to ``rows``.
+
+        The affine coefficients are anchored to the sources supplied when
+        the projection was built, in that order. Later sweeps that fit
+        only the unfrozen sources must use the matching subset.
+        """
+        if rows is None:
+            return self
+        subset = object.__new__(type(self))
+        subset.__dict__.update(self.__dict__)
+        subset.forward = np.ascontiguousarray(self.forward[rows])
+        subset.inverse = np.ascontiguousarray(self.inverse[rows])
+        subset.valid = self.valid[rows]
+        return subset
 
     def inside(self, pixels):
         return self.valid & (np.abs(pixels - self.forward[:, :2]) <= self.radius).all(axis=1)
