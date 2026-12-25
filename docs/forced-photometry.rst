@@ -67,6 +67,36 @@ in ``sources.meta["refepoch_jd"]``. The ``cenpmra`` and ``cenpmdec`` columns
 hold μₐ cos δ and μδ in milliarcseconds per year. Use ``pm_fitted`` to check
 which sources had their motion fit.
 
+Astrometric uncertainties are in ``cenraerr`` and ``cendecerr`` (mas, east
+and north at the reference epoch) and ``cenpmraerr`` and ``cenpmdecerr``
+(mas/yr). With centroid weighting they are formal errors from the visit
+covariances; ``astrom_rchisq`` is the reduced χ² of the astrometric fit over
+``astrom_ndof`` degrees of freedom, so multiplying the variances by it gives
+empirical errors. ``astrom_flag`` is 0 when the source was fitted with the
+requested weighting, 1 when it fell back to flux S/N weights because no
+visit had a usable covariance, and 2 when nothing usable was left and the
+previous position and motion were kept (errors are then NaN).
+
+Formal centroid errors do not include per-exposure WCS errors, which for
+Gaia-tied solutions are typically several mas and dominate for bright
+stars. Set ``astrometric_floor_mas`` to add a per-visit error in quadrature
+to the east and north centroid errors:
+
+.. code-block:: python
+
+    sources, measurements = forced(files, fitpm=True, astrometric_floor_mas=8.,
+                                   astrometry_clip=5.)
+
+``astrometry_clip`` rejects visits whose two-dimensional distance from the
+fitted track exceeds that many sigma, for example cosmic rays, blends, or
+an exposure with a bad WCS. The distances are scaled by their median
+relative to a χ² with two degrees of freedom when that exceeds one, so
+underestimated covariances do not cause good visits to be rejected.
+Rejected visits are re-tested on each iteration and in later sweeps. The
+measurement column ``astrom_used`` marks the visits kept, and
+``astrom_nclip`` counts those rejected per source. Both options are off by
+default.
+
 The fitter builds a master source list from the companion catalogs by
 default. Pass an Astropy table or a table filename with ``mastertab=`` to
 supply a list with ``ra`` and ``dec`` columns in degrees. The first return

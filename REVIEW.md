@@ -114,11 +114,18 @@ Severity scale:
 - In crowded fields, neighbour residuals and PSF mismatch push χ²/dof above 1, so the astrometric weights are over-confident by roughly that factor. This is uniform for similar stars and so harmless to the point estimates, but it affects the errors and the S/N-vs-centroid comparison in the paper.
 - Proposed fix: report `astrom_rchisq` (done) and either scale or document.
 - Also needed: a per-exposure astrometric floor added in quadrature for WCS residuals. A Gaia-tied DECam solution has about 5–15 mas residuals per exposure, which is much larger than the formal centroid errors of bright stars. Without the floor, bright stars dominate and their PM errors are far too small. Add a `astrometric_floor_mas` option, or fit a per-exposure jitter.
+- **Update:** the floor is implemented on the branch as `forced(..., astrometric_floor_mas=…)`, off by default. It adds floor² to the east and north variances of every visit in the covariance-weighted fit. The S/N fallback ignores it, because those weights are only relative. Test: `test_astrometric_floor_calibrates_errors_with_wcs_jitter`, with 1 mas centroid errors and 8 mas jitter. Without the floor the proper-motion pull standard deviation is above 5; with the floor it is within 0.12 of 1.
 
-### 10. No outlier rejection in the astrometric fit. Medium (robustness).
-- Code: `forced.py:678-712`.
-- One visit with a cosmic ray, blend or bad WCS moves the GLS position and PM freely. With ~520 exposures this is certain to happen.
-- Proposed fix: iterative clipping on the whitened 2-D residuals, for example at a χ²₂ threshold of 25 for 3 rounds, recording the visits used. This is cheap inside the existing loop. I left it out to avoid changing the default method without your decision.
+### 10. No outlier rejection in the astrometric fit. Medium (robustness). Implemented as an option.
+- Code: `forced.py:678-712` (on main).
+- One visit with a cosmic ray, blend or bad WCS moves the fitted position and proper motion freely. With ~520 exposures this is certain to happen.
+- Implemented: `forced(..., astrometry_clip=k)`, off by default.
+  - Visits more than k sigma from the fitted track are rejected. The distance is the 2-D Mahalanobis distance for covariance weighting, and the per-axis robust scatter for S/N weighting.
+  - Up to 5 rounds; rejected visits are re-tested each round, and clipping stops if fewer than 3 visits would remain.
+  - The distances are divided by their median relative to a χ² with 2 degrees of freedom when that is greater than 1, so underestimated covariances do not clip good visits.
+  - New measurement column `astrom_used` and source column `astrom_nclip` record the result.
+- Tests: `test_astrometry_clip_rejects_single_bad_visit` (both weightings) and `test_astrometry_clip_keeps_clean_visits_with_underestimated_covariance`.
+- Caveat: a visit near the threshold can switch between kept and rejected from one sweep to the next and delay convergence. The freezing logic limits this, but watch the convergence counts on real data.
 
 ### 11. Forced fluxes are clipped at zero. Medium (methods).
 - Code: `models.cpp:3098`, `forced.py:409`/`:433`.

@@ -241,6 +241,7 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
     objtab['astrom_rchisq'] = np.nan
     objtab['astrom_ndof'] = 0
     objtab['astrom_flag'] = ASTROM_NOT_UPDATED
+    objtab['astrom_nclip'] = 0
     objtab['chisq'] = np.nan
     
     # Initial master list coordinates
@@ -261,7 +262,7 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
           ('ra',float),('dec',float),('x',float),('y',float),('amp',float),
           ('amp_error',float),('flux',float),('fluxerr',float),('damp',float),('dx',float),
           ('dxerr',float),('dy',float),('dyerr',float),('dra',float),
-          ('ddec',float),('sky',float),('chisq',float),('npix',int),('converged',bool)]
+          ('ddec',float),('sky',float),('chisq',float),('npix',int),('converged',bool),('astrom_used',bool)]
     dt.extend((name, float) for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE))
     nmeas = np.sum([f['nmeas'] for f in iminfo])
     #nmeas = np.sum(iminfo['nmeas'])
@@ -739,14 +740,71 @@ def _sky_centroid_covariance(wcs, projection, x, y, dec, covariance):
     return sky
 
 
+# Median of chi-square with one and two degrees of freedom.
+_CHI2_1_MEDIAN = 0.454936423119572
+_CHI2_2_MEDIAN = 2 * np.log(2)
+
+
+def _gls_distances(offsets, years, cov, position, motion):
+    """Squared Mahalanobis distance of each visit from the fitted track."""
+    resid = offsets - (position + years[:, None] * motion)
+    return np.einsum('ki,ki->k', resid, np.linalg.solve(cov, resid[:, :, None])[:, :, 0])
+
+
+def _snr_distances(offsets, years, weight, position, motion, keep):
+    """Squared distance per visit in units of the robust per-axis scatter."""
+    resid2 = weight[:, None] * (offsets - (position + years[:, None] * motion))**2
+    scale = np.median(resid2[keep], axis=0) / _CHI2_1_MEDIAN
+    scale = np.where(scale > 0, scale, 1.0)
+    return np.sum(resid2 / scale, axis=1)
+
+
+def _clipped_astrometry(fit, distances, nrows, clip, min_visits):
+    """Run fit(keep) and reject visits beyond clip sigma, iterating.
+
+    fit(keep) returns a result tuple (or None); distances(result, keep)
+    returns each visit's squared distance in noise units (2 dof). Rejected
+    visits are re-tested on every round, so they can return. The distances
+    are divided by their median relative to a chi-square with 2 dof (when
+    that is larger than 1), so underestimated covariances do not clip
+    good visits. Returns (result, keep).
+    """
+    keep = np.ones(nrows, dtype=bool)
+    result = fit(keep)
+    if clip is None or result is None:
+        return result, keep
+    for _ in range(5):
+        d2 = distances(result, keep)
+        scale = max(np.median(d2[keep]) / _CHI2_2_MEDIAN, 1.0)
+        new_keep = d2 / scale <= clip**2
+        if np.count_nonzero(new_keep) < min_visits or np.array_equal(new_keep, keep):
+            break
+        trial = fit(new_keep)
+        if trial is None:
+            break
+        result, keep = trial, new_keep
+    return result, keep
+
+
 def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
-                  minfitpm=3, mindeltat=365.25, weighting="centroid", active=None):
-    """Combine image centroid corrections in the reference sky tangent plane."""
+                  minfitpm=3, mindeltat=365.25, weighting="centroid", active=None,
+                  astrometric_floor_mas=0.0, astrometry_clip=None):
+    """Combine image centroid corrections in the reference sky tangent plane.
+
+    astrometric_floor_mas is added in quadrature to each visit's east and
+    north centroid errors (centroid weighting), for per-exposure WCS errors.
+    With astrometry_clip set, visits farther than that many sigma from the
+    fitted track (2-D distance) are left out of the fit; meastab
+    'astrom_used' records the visits kept and objtab 'astrom_nclip' the
+    number rejected.
+    """
     snr_valid = np.isfinite(meastab['amp_error']) & (meastab['amp_error'] > 0)
     has_covariance = np.zeros(len(meastab), dtype=bool)
     if weighting == 'centroid' and set(_SKY_COVARIANCE).issubset(meastab.colnames):
         cov = _covariance_matrix(np.column_stack([meastab[name] for name in _SKY_COVARIANCE]))
         has_covariance = _valid_covariance(cov)
+        if astrometric_floor_mas > 0:
+            cov = cov + astrometric_floor_mas**2 * np.eye(2)
     valid = ((meastab['npix'] > 0) & (meastab['amp'] > 0)
              & np.isfinite(meastab['dra']) & np.isfinite(meastab['ddec'])
              & (snr_valid | has_covariance))
@@ -759,6 +817,10 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
         objtab['astrom_ndof'] = 0
     if 'astrom_flag' not in objtab.colnames:
         objtab['astrom_flag'] = ASTROM_NOT_UPDATED
+    if 'astrom_nclip' not in objtab.colnames:
+        objtab['astrom_nclip'] = 0
+    if 'astrom_used' not in meastab.colnames:
+        meastab['astrom_used'] = False
 
     def motion_allowed(rows):
         times = dates[rows]
@@ -793,24 +855,48 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
             objtab['chisq'][i] = np.mean(chisq[indices])
         measured = indices[has_covariance[indices]]
         snr_indices = indices[use_snr[indices]]
+        meastab['astrom_used'][np.asarray(objindex[i], dtype=int)] = False
         result = None
         flag = ASTROM_FIT
+        used = indices[:0]
         if measured.size:
-            use_motion = motion_allowed(measured)
-            result = _gls_astrometry(offsets[measured], years[measured],
-                                     cov[measured], use_motion)
+            rows = measured
+
+            def gls(keep, rows=rows):
+                return _gls_astrometry(offsets[rows[keep]], years[rows[keep]],
+                                       cov[rows[keep]], motion_allowed(rows[keep]))
+
+            def gls_d2(result, keep, rows=rows):
+                return _gls_distances(offsets[rows], years[rows], cov[rows], *result[:2])
+
+            result, keep = _clipped_astrometry(gls, gls_d2, rows.size, astrometry_clip, 3)
+            used = rows[keep]
         if result is None and snr_indices.size:
             # No usable centroid covariance (or it could not be factored):
             # fall back to flux S/N weights for this source.
             if weighting == 'centroid':
                 flag = ASTROM_SNR_FALLBACK
-            use_motion = motion_allowed(snr_indices)
-            result = _snr_astrometry(offsets[snr_indices], years[snr_indices],
-                                     weight[snr_indices], use_motion)
+            rows = snr_indices
+
+            def snr(keep, rows=rows):
+                return _snr_astrometry(offsets[rows[keep]], years[rows[keep]],
+                                       weight[rows[keep]], motion_allowed(rows[keep]))
+
+            def snr_d2(result, keep, rows=rows):
+                return _snr_distances(offsets[rows], years[rows], weight[rows],
+                                      *result[:2], keep)
+
+            result, keep = _clipped_astrometry(snr, snr_d2, rows.size, astrometry_clip, 3)
+            used = rows[keep]
+        if result is not None:
+            use_motion = motion_allowed(used)
+            meastab['astrom_used'][used] = True
+            objtab['astrom_nclip'][i] = len(rows) - len(used)
         if result is None:
             # Nothing usable: keep the previous position and motion, report
             # no uncertainties and leave the source out of this update.
             objtab['astrom_flag'][i] = ASTROM_NOT_UPDATED
+            objtab['astrom_nclip'][i] = 0
             objtab['pm_fitted'][i] = False
             for name in (*_ASTROMETRY_ERRORS, 'astrom_rchisq'):
                 objtab[name][i] = np.nan
@@ -1177,7 +1263,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            position_tolerance=0.001, flux_tolerance=0.001, scratch_dir=None,
            ram_budget_mib=256, projection_mode='exact', projection_tolerance_mas=0.1,
            astrometry_weighting='centroid', master_method='catalog', master_options=None,
-           freeze_converged=True):
+           freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1202,6 +1288,13 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     The astrometric fit uses per-visit centroid covariance by default.
     Set astrometry_weighting='snr' to use flux S/N weighting.
 
+    astrometric_floor_mas adds a per-visit error in quadrature to the east
+    and north centroid errors, for per-exposure WCS errors (centroid
+    weighting only; S/N weights are relative). astrometry_clip, if set,
+    rejects visits more than that many sigma (2-D) from the fitted track,
+    iterating up to five times; the measurement column 'astrom_used' and
+    the source column 'astrom_nclip' record the result.
+
     Set projection_mode to 'affine' or 'polynomial' to test native WCS
     approximations during sweeps. The output uses the full WCS.
 
@@ -1215,6 +1308,10 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
         raise ValueError('ram_budget_mib must be finite and non-negative')
     if astrometry_weighting not in ('centroid', 'snr'):
         raise ValueError('astrometry_weighting must be centroid or snr')
+    if not (np.isfinite(astrometric_floor_mas) and astrometric_floor_mas >= 0):
+        raise ValueError('astrometric_floor_mas must be finite and non-negative')
+    if astrometry_clip is not None and not (np.isfinite(astrometry_clip) and astrometry_clip > 0):
+        raise ValueError('astrometry_clip must be None or a positive number of sigma')
     if projection_mode not in ('exact', 'affine', 'polynomial'):
         raise ValueError('projection_mode must be exact, affine or polynomial')
     if not 0 < projection_tolerance_mas < np.inf:
@@ -1286,6 +1383,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
             previous = objects[active]
             update_object(objects, measurements, indices, refepoch, fitpm=fitpm,
                           minfitpm=minfitpm, mindeltat=mindeltat, weighting=astrometry_weighting,
+                          astrometric_floor_mas=astrometric_floor_mas,
+                          astrometry_clip=astrometry_clip,
                           active=active)
             current = objects[active]
             old = SkyCoord(previous['cenra'], previous['cendec'], unit='deg')
@@ -1312,6 +1411,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                       f'of {len(objects)} sources converged')
 
     objects.meta['astrometry_weighting'] = astrometry_weighting
+    objects.meta['astrometric_floor_mas'] = float(astrometric_floor_mas)
+    objects.meta['astrometry_clip'] = astrometry_clip
     objects.meta['projection_mode'] = projection_mode
     objects.meta['projection_exposures'] = sum(info.get('projection') is not None for info in iminfo)
     objects.meta.update(residual_ram_bytes=store.ram_bytes,

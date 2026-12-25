@@ -226,3 +226,104 @@ def test_update_object_falls_back_to_snr_then_keeps_position(monkeypatch):
     assert (obj['cenra'][0], obj['cendec'][0]) == before and obj['cenpmra'][0] == 3.0
     for name in ('cenraerr', 'cendecerr', 'cenpmraerr', 'cenpmdecerr', 'astrom_rchisq'):
         assert np.isnan(obj[name][0])
+
+
+def _track(rng, nvisit=12, sigma=(1.0, 1.0), jitter=0.0, outlier=None):
+    """Simulated visits on a linear track: per-visit centroid error sigma,
+    extra per-exposure (WCS) jitter, and optional outlier (index, offset)."""
+    from astropy import units as u
+    from astropy.coordinates import SkyCoord
+    from astropy.table import Table
+    from astropy.time import Time
+    epoch = Time('2022-01-01')
+    years = np.linspace(-5, 5, nvisit)
+    sigma = np.asarray(sigma, dtype=float)
+    center = SkyCoord(76.1, -69.3, unit='deg')
+    motion = rng.normal(0, 5, 2)
+    offsets = (years[:, None] * motion + rng.normal(0, 1, (nvisit, 2)) * sigma
+               + rng.normal(0, 1, (nvisit, 2)) * jitter)
+    if outlier is not None:
+        offsets[outlier[0]] += outlier[1]
+    visits = center.spherical_offsets_by(offsets[:, 0] * u.mas, offsets[:, 1] * u.mas)
+    meas = Table(dict(
+        npix=np.full(nvisit, 15), amp=np.full(nvisit, 100.), amp_error=np.ones(nvisit),
+        ra=visits.ra.deg, dec=visits.dec.deg, dra=np.zeros(nvisit), ddec=np.zeros(nvisit),
+        objindex=np.zeros(nvisit, dtype=int), jd=epoch.jd + 365.25 * years,
+        chisq=np.ones(nvisit), cov_east_east=np.full(nvisit, sigma[0]**2),
+        cov_east_north=np.zeros(nvisit), cov_north_north=np.full(nvisit, sigma[1]**2)))
+    obj = Table(dict(cenra=[center.ra.deg], cendec=[center.dec.deg],
+                     cenpmra=[0.], cenpmdec=[0.], pm_fitted=[False], chisq=[0.]))
+    return obj, meas, epoch, motion
+
+
+def _pm(obj):
+    return np.array([obj['cenpmra'][0], obj['cenpmdec'][0]])
+
+
+def test_astrometric_floor_calibrates_errors_with_wcs_jitter():
+    rng = np.random.default_rng(11)
+    pulls = {0.0: [], 8.0: []}
+    for trial in range(300):
+        obj, meas, epoch, motion = _track(rng, sigma=(1.0, 1.0), jitter=8.0)
+        for floor in pulls:
+            trial_obj = obj.copy()
+            forced.update_object(trial_obj, meas, [np.arange(12)], epoch, fitpm=True,
+                                 astrometric_floor_mas=floor)
+            err = np.array([trial_obj['cenpmraerr'][0], trial_obj['cenpmdecerr'][0]])
+            pulls[floor].append((_pm(trial_obj) - motion) / err)
+            if floor:
+                assert abs(trial_obj['astrom_rchisq'][0] - 1) < 1.5
+    # Formal errors without the floor are ~8x too small; with it they are calibrated.
+    assert np.std(pulls[0.0]) > 5
+    np.testing.assert_allclose(np.std(pulls[8.0], axis=0), 1.0, atol=0.12)
+
+
+@pytest.mark.parametrize('weighting', ['centroid', 'snr'])
+def test_astrometry_clip_rejects_single_bad_visit(weighting):
+    rng = np.random.default_rng(12)
+    obj, meas, epoch, motion = _track(rng, sigma=(2.0, 2.0), outlier=(11, [150., -90.]))
+    plain = obj.copy()
+    forced.update_object(plain, meas, [np.arange(12)], epoch, fitpm=True, weighting=weighting)
+    clipped = obj.copy()
+    forced.update_object(clipped, meas, [np.arange(12)], epoch, fitpm=True,
+                         weighting=weighting, astrometry_clip=5.0)
+    # The outlier drags the unclipped motion by several mas/yr.
+    assert np.max(np.abs(_pm(plain) - motion)) > 3
+    err = np.array([clipped['cenpmraerr'][0], clipped['cenpmdecerr'][0]])
+    assert np.all(np.abs(_pm(clipped) - motion) < 4 * err)
+    assert clipped['astrom_nclip'][0] == 1
+    np.testing.assert_array_equal(meas['astrom_used'], np.arange(12) != 11)
+    assert clipped['astrom_ndof'][0] == 2 * 11 - 4
+
+
+def test_astrometry_clip_keeps_clean_visits_with_underestimated_covariance():
+    rng = np.random.default_rng(13)
+    nclip = 0
+    for trial in range(100):
+        # True scatter 10x the reported centroid errors: robust scaling must
+        # stop the clip from rejecting good visits.
+        obj, meas, epoch, _ = _track(rng, sigma=(0.2, 0.2), jitter=2.0)
+        forced.update_object(obj, meas, [np.arange(12)], epoch, fitpm=True,
+                             astrometry_clip=5.0)
+        nclip += obj['astrom_nclip'][0]
+    assert nclip <= 3
+
+
+def test_forced_accepts_floor_and_clip(tmp_path):
+    files, master, epoch, *_ = make_mock_exposures(tmp_path)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=8)
+    with pytest.raises(ValueError):
+        forced.forced(files, astrometric_floor_mas=-1, **options)
+    with pytest.raises(ValueError):
+        forced.forced(files, astrometry_clip=0, **options)
+    plain, _ = forced.forced(files, **options)
+    objects, meas = forced.forced(files, astrometric_floor_mas=2.0, astrometry_clip=5.0,
+                                  **options)
+    assert objects.meta['astrometric_floor_mas'] == 2.0
+    assert objects.meta['astrometry_clip'] == 5.0
+    assert np.all(meas['astrom_used']) and np.all(objects['astrom_nclip'] == 0)
+    assert np.all(objects['cenpmraerr'] > plain['cenpmraerr'])
+    from astropy.coordinates import SkyCoord
+    a = SkyCoord(plain['cenra'], plain['cendec'], unit='deg')
+    b = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
+    assert np.max(a.separation(b).mas) < 5
