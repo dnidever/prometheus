@@ -2867,15 +2867,15 @@ bool forced_centroid_step(
         start_cost += residual * residual * w;
         for (int a = 0; a < 4; ++a) {
             const double weighted = jac[a] * w;
-            rhs[a] += weighted * residual * w;
+            rhs[a] += weighted * residual;
             for (int b = 0; b <= a; ++b) {
                 covariance_normal[a][b] += weighted * jac[b];
-                weighted_normal[a][b] += weighted * jac[b] * w;
             }
         }
     });
-    // The existing QR path scales both the Jacobian and residual by w.
-    // Its uncertainty calculation uses a separate, singly weighted Hessian.
+    // Inverse-variance weighted Gauss-Newton step: (J^T W J) step = J^T W r.
+    // The same normal matrix gives the parameter covariance.
+    weighted_normal = covariance_normal;
     if (!solve_star_step(weighted_normal, rhs, 4, step) ||
         !solve_star_step(covariance_normal, LocalVector{1, 0, 0, 0}, 4, inverse_column)) {
         return false;

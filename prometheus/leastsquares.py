@@ -242,9 +242,19 @@ def lsq_solve(xdata,data,jac,initpar,error=None,method='qr',model=None,
     
 
 def jac_solve(jac,resid,method=None,weight=None):
-    """ Thin wrapper for the various jacobian solver method."""
+    """ Thin wrapper for the various jacobian solver method.
+
+    ``weight`` is the inverse variance (1/sigma**2) of each pixel, as for
+    jac_covariance(). The low-level *_jac_solve functions take row scale
+    factors, so they are given sqrt(weight): the step then minimizes
+    sum(weight * resid**2), the chi-square whose Hessian jac_covariance()
+    inverts. (Earlier versions used the inverse variance itself as the row
+    scale, weighting pixels by 1/sigma**4.)
+    """
 
     npix,npars = jac.shape
+    if weight is not None:
+        weight = np.sqrt(np.maximum(np.asarray(weight, dtype=float), 0))
 
     #if npars==3:
     #    import pdb; pdb.set_trace()

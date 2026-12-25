@@ -143,3 +143,14 @@ def test_average_photometry_is_flux_weighted_mean():
     np.testing.assert_allclose(out['rmagerr'][0], 1.0857362 * np.sqrt(1 / w.sum()) / mean,
                                rtol=1e-6)
     assert mags.min() < out['rmag'][0] < mags.max()
+
+
+@pytest.mark.parametrize('method', ['qr', 'svd', 'cholesky', 'lu'])
+def test_jac_solve_uses_inverse_variance_weights(method):
+    rng = np.random.default_rng(3)
+    jac = rng.normal(size=(60, 3))
+    resid = rng.normal(size=60)
+    ivar = rng.uniform(0.1, 10.0, size=60)
+    expected = np.linalg.solve(jac.T @ (ivar[:, None] * jac), jac.T @ (ivar * resid))
+    np.testing.assert_allclose(leastsquares.jac_solve(jac, resid, method=method, weight=ivar),
+                               expected, rtol=1e-9, atol=1e-12)
