@@ -149,6 +149,28 @@ Original note:
 - `span` is the largest |t − refepoch| over all exposures, not over each source's own epochs. This is conservative, so it is fine.
 - Not a bug, but it matters for the paper text: frozen sources are not re-centred when their neighbours change later. The final pass refits only fluxes. The paper's description at line 376 is accurate.
 
+### 13b. Per-exposure step acceptance; sources wander from their detections. High; options added.
+- **LMC test (2026-12-26):** about 10% of sources end ≥0.5″ from their master positions and 1% end 1.5–2″ away. 557 near-non-detections never move (every visit has dra=ddec=0) and carry PM errors above 50 mas/yr.
+- **Cause, first part:** each exposure line-searches and clamps its own centroid step to 0.5 px before the steps are combined. For low-S/N visits the line search often returns 0, and which visits accept can flip from sweep to sweep. That is a plausible cause of the limit cycles.
+- **Cause, second part:** nothing ties a source to its master position.
+- **Fix on the branch, all options off by default:**
+  - `step_control='source'`: a raw Gauss-Newton step per exposure from new C++ kernels `forced_recenter_raw_f32/f64`, linearized at the fixed-position amplitude. The combined move is limited to `step_limit_mas`, and acceptance is decided on the source's total χ² on the next sweep, with halving and backtracking.
+  - `position_prior_mas`.
+  - `min_astrometric_snr`, which holds and flags low-S/N sources (`astrom_flag` 3, column `astrom_snr`).
+  - Logging: per-sweep `objects.meta['sweep_log']` and per-source `conv_fail`.
+- **Stress test** (`validation/forced_step_control_stress.py`: 12 epochs; bright stars with faint companions 1.2–2 px away; isolated faint sources; 3 seeds):
+
+  | case | unconverged, visit → source | worst isolated faint drift, visit → source | bright median, visit → source | companion median, visit → source |
+  |---|---|---|---|---|
+  | perfect PSF | 0.44 → 0.02 | 366 → 282 mas | 1.6 → 2.3 mas | 301 → 189 mas |
+  | 3% PSF mismatch | 0.69 → 0.07 | 1,828 → 251 mas | 1.7 → 12.5 mas | 391 → 149 mas |
+  | 3% mismatch, brighter companions | 0.83 → 0.07 | 1,763 → 487 mas | 17.3 → 7.8 mas | — |
+
+- **Caveat, bright stars:** with PSF mismatch and an undetectable companion, source step control follows the falling χ² to a minimum where the companion takes up mismatch light and the bright star shifts by about 10 mas. Visit step control avoided that only because the companion wandered off.
+- **Prior and hold:** the 30 mas prior barely helps there, because the companions' formal errors are small. `min_astrometric_snr=5` halves the companion drift (149 → 85 mas). Many of these companions reach S/N 5–30 by soaking up mismatch light.
+- **Verdict:** source step control fixes convergence and isolated-source drift. Faint companions of bright stars still need a better PSF, or a test for unresolved companions.
+- Not yet tried on the LMC data.
+
 ### 14. `update_object` Cholesky raises on degenerate covariances. Critical, fixed.
 - Code: `forced.py:631`, `:698`.
 - This crashed the real LMC forced run after 74 min: `numpy.linalg.LinAlgError: Matrix is not positive definite` from `forced.py:698`. It used 40 DECam r-band cutouts with polynomial projection, `fitpm=True` and centroid weighting.

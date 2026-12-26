@@ -56,6 +56,31 @@ larger of the absolute limit and ``relative_tolerance`` times
 astrometric errors use the absolute tolerance alone. The option is off by
 default and is recorded in ``objects.meta['relative_tolerance']``.
 
+By default each exposure line-searches its own centroid step and limits it
+to 0.5 px before the exposures are combined (``step_control='visit'``).
+For faint sources this per-exposure decision often rejects the step or
+flips between exposures from sweep to sweep, so sources either never move
+or never settle. With ``step_control='source'`` each exposure reports its
+full Gauss-Newton step, linearized at the best amplitude for the current
+position. The combined fit proposes one move per source, limited to
+``step_limit_mas`` (default half the median pixel scale) for the position
+change plus the time span times the proper-motion change. A move is kept
+only if the source's total chi-square over all exposures, measured on the
+next sweep, does not rise. A rejected move is halved, at most three times,
+then undone, and that source's step limit is halved; each accepted move
+doubles the limit back up. ``position_prior_mas`` adds a Gaussian prior of
+that width pulling each source toward its master position (centroid
+weighting only). ``min_astrometric_snr`` holds sources whose combined flux
+S/N from the first sweep, ``astrom_snr``, is below the threshold at their
+master position with no proper motion (``astrom_flag`` 3); only their
+fluxes are fitted. All three are off by default.
+
+``objects.meta['sweep_log']`` has one entry per sweep with the number of
+active sources failing the position test only, the flux test only, both,
+or with a non-finite chi-square, and (source step control) how many moves
+were limited or rejected. The source column ``conv_fail`` gives the last
+sweep's failures as bits: 1 position, 2 flux, 4 chi-square.
+
 Frozen source models remain in the exposure residuals. The final flux pass
 includes every source. Set ``freeze_converged=False`` to revisit every
 source on each sweep.

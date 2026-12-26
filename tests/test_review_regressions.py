@@ -374,3 +374,174 @@ def test_relative_tolerance_off_matches_default(tmp_path):
     for name in ('cenra', 'cendec', 'cenpmra', 'cenpmdec', 'niter'):
         assert np.array_equal(a[name], b[name])
     assert np.array_equal(am['amp'], bm['amp'])
+
+
+# --- Source-level step control, position prior, low-S/N hold, sweep log ---
+
+def _single_star(offset):
+    from astropy.table import Table
+    from prometheus import models
+    from prometheus.ccddata import CCDData
+    psf = models.PSFGaussian([1.3, 1.4, 0.1], npix=15)
+    y, x = np.mgrid[:30, :30]
+    truth = (500., 15.0 + offset[0], 14.0 + offset[1])
+    data = psf(x, y, list(truth))
+    cat = Table({"x": [15.0], "y": [14.0], "amp": [0.], "sky": [0.],
+                 "converged": [False], "amp_error": [0.], "dx": [0.], "dy": [0.],
+                 "chisq": [0.], "npix": [0], "cov_xx": [np.nan], "cov_xy": [np.nan],
+                 "cov_yy": [np.nan]})
+    image = CCDData(data, error=np.full_like(data, 0.5))
+    _ = image.sky
+    return psf, image, cat, truth
+
+
+def test_raw_kernel_reports_unlimited_step_and_fixed_position_amplitude():
+    if forced.forced_recenter_raw_f64 is None:
+        pytest.skip("C++ raw forced kernel is unavailable")
+    offset = (0.9, -0.7)
+    psf, image, cat, truth = _single_star(offset)
+    limited, _ = forced._solve_native(psf, image.copy(), cat, 4.0, True)
+    psf, image, cat, truth = _single_star(offset)
+    raw, _ = forced._solve_native(psf, image.copy(), cat, 4.0, True, raw_steps=True)
+    psf, image, cat, truth = _single_star(offset)
+    fixed, _ = forced._solve_native(psf, image.copy(), cat, 4.0, False)
+    assert abs(limited['dx'][0]) <= 0.5 + 1e-12 and abs(limited['dy'][0]) <= 0.5 + 1e-12
+    assert abs(raw['dx'][0]) > 0.5
+    assert abs(raw['dx'][0] - offset[0]) < abs(limited['dx'][0] - offset[0])
+    assert abs(raw['dy'][0] - offset[1]) < abs(limited['dy'][0] - offset[1])
+    # The amplitude goes with the residual model at the catalog position.
+    assert raw['amp'][0] == pytest.approx(fixed['amp'][0], rel=1e-10)
+    assert raw['cov_xx'][0] > 0 and raw['cov_yy'][0] > 0
+
+
+def _steps_table(n=2):
+    from astropy.table import Table
+    return Table({'cenra': np.full(n, 10.0), 'cendec': np.full(n, -60.0),
+                  'cenpmra': np.zeros(n), 'cenpmdec': np.zeros(n)})
+
+
+def _chi2_meas(values):
+    from astropy.table import Table
+    return Table({'objindex': np.arange(len(values)), 'npix': np.ones(len(values), int),
+                  'chisq': np.asarray(values, float)})
+
+
+def test_source_steps_limit_and_reject():
+    from astropy.coordinates import SkyCoord
+    objects = _steps_table()
+    steps = forced._SourceSteps(objects, 100.0, 2.0)
+    fit_now = np.ones(2, dtype=bool)
+    assert not np.any(steps.review(objects, _chi2_meas([10., 10.]), fit_now))
+    base = objects.copy()
+    origin = SkyCoord(10.0, -60.0, unit='deg')
+    far = origin.spherical_offsets_by(400 * u_mas(), 0 * u_mas())
+    objects['cenra'][0], objects['cendec'][0] = far.ra.deg, far.dec.deg   # 400 mas move
+    objects['cenpmra'][1] = 10.0                                         # 20 mas over span
+    limited = steps.limit(base, objects, fit_now)
+    assert list(limited) == [True, False]
+    moved = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
+    assert moved[0].separation(origin).mas == pytest.approx(100.0, rel=1e-6)
+    assert objects['cenpmra'][1] == pytest.approx(10.0)
+    # Source 0 got worse, source 1 better: only source 0 is halved back.
+    rejected = steps.review(objects, _chi2_meas([12., 9.]), fit_now)
+    assert list(rejected) == [True, False]
+    moved = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
+    assert moved[0].separation(origin).mas == pytest.approx(50.0, rel=1e-6)
+    assert steps.limit_mas[0] == pytest.approx(50.0)
+    # Three more rises: 25, 12.5, then undone back to the accepted track.
+    for expected in (25.0, 12.5, 0.0):
+        steps.review(objects, _chi2_meas([12., 9.]), fit_now)
+        moved = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
+        assert moved[0].separation(origin).mas == pytest.approx(expected, abs=1e-6)
+    # With no move left, a rise is not a rejection; acceptance regrows the limit.
+    assert not steps.review(objects, _chi2_meas([12., 9.]), fit_now)[0]
+    assert steps.limit_mas[0] == pytest.approx(2 * 100.0 / 16)
+    # Rounding-level rises are not rejections.
+    objects['cenpmra'][1] = 1.0
+    steps.limit(objects.copy(), objects, fit_now)
+    assert not np.any(steps.review(objects, _chi2_meas([12., 9.0 + 1e-6]), fit_now))
+
+
+def u_mas():
+    import astropy.units as u
+    return u.mas
+
+
+def test_gls_prior_pulls_position_and_keeps_visit_ndof():
+    rng = np.random.default_rng(5)
+    years = np.linspace(-2, 2, 8)
+    offsets = rng.normal(0, 1.0, (8, 2)) + np.array([30.0, -20.0])
+    cov = np.broadcast_to(np.eye(2), (8, 2, 2)).copy()
+    plain = forced._gls_astrometry(offsets, years, cov, True)
+    weak = forced._gls_astrometry(offsets, years, cov, True, ((0.0, 0.0), 1e4))
+    strong = forced._gls_astrometry(offsets, years, cov, True, ((0.0, 0.0), 1e-3))
+    np.testing.assert_allclose(weak[0], plain[0], atol=1e-3)
+    np.testing.assert_allclose(strong[0], (0.0, 0.0), atol=1e-3)
+    assert plain[3] == weak[3] == strong[3] == 2 * 8 - 4
+    assert np.all(np.diag(strong[2])[:2] < np.diag(plain[2])[:2])
+
+
+def test_update_object_prior_pulls_toward_master():
+    from test_review_regressions import _track
+    rng = np.random.default_rng(3)
+    obj, meas, epoch, _ = _track(rng, sigma=(5.0, 5.0), jitter=0.0)
+    obj['cenra0'] = obj['cenra']
+    obj['cendec0'] = obj['cendec']
+    # Shift every visit 60 mas east of the master position.
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+    base = SkyCoord(meas['ra'] + meas['dra'], meas['dec'] + meas['ddec'], unit='deg')
+    shifted = base.spherical_offsets_by(60 * u.mas, 0 * u.mas)
+    meas['dra'] = shifted.ra.deg - meas['ra']
+    meas['ddec'] = shifted.dec.deg - meas['dec']
+    master = SkyCoord(obj['cenra0'], obj['cendec0'], unit='deg')
+
+    def east_of_master(prior):
+        o, m = obj.copy(), meas.copy()
+        forced.update_object(o, m, [np.arange(len(m))], epoch, fitpm=True,
+                             position_prior_mas=prior)
+        east, _ = master.spherical_offsets_to(SkyCoord(o['cenra'], o['cendec'], unit='deg'))
+        return east.mas[0]
+
+    free, loose, tight = east_of_master(None), east_of_master(1e4), east_of_master(0.1)
+    assert free > 40
+    assert loose == pytest.approx(free, abs=0.1)
+    assert abs(tight) < 5
+
+
+def test_forced_source_steps_prior_low_snr_and_log(tmp_path):
+    from astropy.coordinates import SkyCoord
+    files, master, epoch, *_ = make_mock_exposures(tmp_path)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=20)
+    for bad in (dict(step_control='pixel'), dict(step_limit_mas=0),
+                dict(position_prior_mas=-1), dict(min_astrometric_snr=np.nan)):
+        with pytest.raises(ValueError):
+            forced.forced(files, **bad, **options)
+    visit, _ = forced.forced(files, **options)
+    assert visit.meta['step_control'] == 'visit'
+    log = visit.meta['sweep_log']
+    assert log and {'fail_position_only', 'fail_flux_only', 'fail_both',
+                    'steps_rejected'} <= set(log[0])
+    assert log[-1]['converged'] == log[-1]['active'] or log[-1]['sweep'] == 20
+    assert np.all(visit['conv_fail'] == 0) and np.all(visit['astrom_snr'] > 10)
+
+    source, _ = forced.forced(files, step_control='source', **options)
+    assert source.meta['step_limit_mas'] == pytest.approx(125.0)   # 0.5 x 0.25"
+    assert np.all(source['converged'])
+    a = SkyCoord(visit['cenra'], visit['cendec'], unit='deg')
+    b = SkyCoord(source['cenra'], source['cendec'], unit='deg')
+    sigma = np.hypot(visit['cenraerr'], visit['cendecerr'])
+    assert np.all(a.separation(b).mas < 0.5 * sigma)
+    np.testing.assert_allclose(source['cenpmra'], visit['cenpmra'],
+                               atol=float(np.max(visit['cenpmraerr'])))
+
+    held, held_meas = forced.forced(files, min_astrometric_snr=1e6, **options)
+    assert np.all(held['astrom_flag'] == forced.ASTROM_LOW_SNR)
+    assert not np.any(held['pm_fitted']) and np.all(np.isnan(held['cenpmraerr']))
+    np.testing.assert_array_equal(held['cenra'], held['cenra0'])
+    np.testing.assert_array_equal(held['cenpmra'], 0.0)
+    assert np.all(held['converged']) and np.all(held_meas['amp'] > 0)
+
+    prior, _ = forced.forced(files, position_prior_mas=1e5, **options)
+    c = SkyCoord(prior['cenra'], prior['cendec'], unit='deg')
+    assert np.all(a.separation(c).mas < 0.1 * sigma)

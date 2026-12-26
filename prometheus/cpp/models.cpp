@@ -2827,7 +2827,7 @@ bool forced_centroid_step(
     DoubleArray& parameters, double old_amp, double xc, double yc, double radius,
     int osamp, Parse parse, Evaluate evaluate, const BilinearPsf* lookup,
     double& amplitude, double& dx, double& dy, double& variance_factor,
-    std::array<double, 3>& centroid_covariance) {
+    std::array<double, 3>& centroid_covariance, bool raw = false) {
     const LocalVector initial{old_amp > 0 ? old_amp : 1.0, xc, yc, 0};
     const double norm = 1.0 / (osamp * osamp);
     const auto visit = [&](const LocalVector& trial, int derivatives, auto consume) {
@@ -2880,6 +2880,30 @@ bool forced_centroid_step(
         !solve_star_step(covariance_normal, LocalVector{1, 0, 0, 0}, 4, inverse_column)) {
         return false;
     }
+    const auto centroid_errors = [&]() {
+        LocalVector inverse_x{}, inverse_y{};
+        if (solve_star_step(covariance_normal, LocalVector{0, 1, 0, 0}, 4, inverse_x) &&
+            solve_star_step(covariance_normal, LocalVector{0, 0, 1, 0}, 4, inverse_y)) {
+            centroid_covariance = {inverse_x[1], (inverse_x[2] + inverse_y[1]) / 2, inverse_y[2]};
+        }
+    };
+    if (raw) {
+        // Source-level step control: report the full Gauss-Newton centroid
+        // step and leave limiting and acceptance to the caller, which combines
+        // every exposure's step before deciding. Only a runaway guard of the
+        // fitting box size is applied here. The caller refits the amplitude
+        // at the fixed position.
+        if (!std::isfinite(start_cost) || !std::isfinite(step[1]) || !std::isfinite(step[2])) {
+            return false;
+        }
+        const double guard = std::max<double>(fit.x1 - fit.x0, fit.y1 - fit.y0);
+        amplitude = initial[0];
+        dx = std::clamp(step[1], -guard, guard);
+        dy = std::clamp(step[2], -guard, guard);
+        variance_factor = inverse_column[0];
+        centroid_errors();
+        return true;
+    }
     const auto trial_cost = [&](double fraction) {
         auto trial = initial;
         for (int k = 0; k < 4; ++k) {
@@ -2925,15 +2949,11 @@ bool forced_centroid_step(
     dx = fitted[1] - xc;
     dy = fitted[2] - yc;
     variance_factor = inverse_column[0];
-    LocalVector inverse_x{}, inverse_y{};
-    if (solve_star_step(covariance_normal, LocalVector{0, 1, 0, 0}, 4, inverse_x) &&
-        solve_star_step(covariance_normal, LocalVector{0, 0, 1, 0}, 4, inverse_y)) {
-        centroid_covariance = {inverse_x[1], (inverse_x[2] + inverse_y[1]) / 2, inverse_y[2]};
-    }
+    centroid_errors();
     return true;
 }
 
-template <typename Real, bool Recenter = false>
+template <typename Real, bool Recenter = false, bool Raw = false>
 py::object forced_amplitudes(
     const py::array_t<Real, py::array::c_style | py::array::forcecast>& image,
     const DoubleArray& weights, const DoubleArray& x, const DoubleArray& y,
@@ -3075,15 +3095,44 @@ py::object forced_amplitudes(
         double fitted = 0, dx = 0, dy = 0, variance_factor = 0;
         std::array<double, 3> centroid_covariance{};
         if constexpr (Recenter) {
+            // Raw steps linearize at the best amplitude for the catalog
+            // position: the centroid step scales with the amplitude it is
+            // linearized at, and there is no line search to correct it.
+            double linearize_amp = old_amp;
+            if constexpr (Raw) {
+                double dot = 0, norm2 = 0;
+                fit_values([&](double model, double pixel, double wt) {
+                    dot += wt * model * pixel;
+                    norm2 += wt * model * model;
+                });
+                if (!std::isfinite(dot)) {
+                    return py::none();
+                }
+                linearize_amp = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
+            }
             const auto solve = [&](auto parse, auto evaluate) {
                 return forced_centroid_step(fit, nx, data, weight, parameters,
-                                            old_amp, xc, yc, radius, osamp, parse, evaluate, lookup,
-                                            fitted, dx, dy, variance_factor, centroid_covariance);
+                                            linearize_amp, xc, yc, radius, osamp, parse, evaluate, lookup,
+                                            fitted, dx, dy, variance_factor, centroid_covariance,
+                                            Raw);
             };
             bool solved = false;
             visit_psf(psf_type, [&](auto parse, auto evaluate) { solved = solve(parse, evaluate); });
             if (!solved) {
                 return py::none();
+            }
+            if constexpr (Raw) {
+                // The residual keeps the model at the catalog position, so
+                // fit the amplitude there (inverse-variance weighted).
+                double dot = 0, norm2 = 0;
+                fit_values([&](double model, double pixel, double wt) {
+                    dot += wt * model * pixel;
+                    norm2 += wt * model * model;
+                });
+                if (!std::isfinite(dot)) {
+                    return py::none();
+                }
+                fitted = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
             }
         } else {
             // The fixed-position NNLS problem has one inverse-variance-weighted
@@ -3120,7 +3169,9 @@ py::object forced_amplitudes(
         // Degrees of freedom count only pixels that carry weight.
         const double dof = std::max<double>(usable - (Recenter ? 4 : 1), 1);
         out(i, 0) = fitted;
-        out(i, 1) = Recenter ? std::sqrt(chisq / dof * variance_factor)
+        // Raw steps refit the amplitude at the fixed position, so its error
+        // is the fixed-position one.
+        out(i, 1) = (Recenter && !Raw) ? std::sqrt(chisq / dof * variance_factor)
                             : std::sqrt(chisq / dof / hessian);
         out(i, 2) = usable > 0 ? chisq / usable : 0.0;
         out(i, 3) = usable;
@@ -3410,6 +3461,8 @@ PYBIND11_MODULE(_models_cpp, module) {
     bind_forced("forced_amplitudes_f64", &forced_amplitudes<double>);
     bind_forced("forced_recenter_f32", &forced_amplitudes<float, true>);
     bind_forced("forced_recenter_f64", &forced_amplitudes<double, true>);
+    bind_forced("forced_recenter_raw_f32", &forced_amplitudes<float, true, true>);
+    bind_forced("forced_recenter_raw_f64", &forced_amplitudes<double, true, true>);
     module.attr("forced_bilinear_lookup") = true;
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(
