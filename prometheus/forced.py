@@ -269,12 +269,14 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
           ('ra',float),('dec',float),('x',float),('y',float),('amp',float),
           ('amp_error',float),('flux',float),('fluxerr',float),('damp',float),('dx',float),
           ('dxerr',float),('dy',float),('dyerr',float),('dra',float),
-          ('ddec',float),('sky',float),('chisq',float),('npix',int),('converged',bool),('astrom_used',bool)]
+          ('ddec',float),('visit_ra',float),('visit_dec',float),('sky',float),('chisq',float),
+          ('npix',int),('converged',bool),('astrom_used',bool)]
     dt.extend((name, float) for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE))
     nmeas = np.sum([f['nmeas'] for f in iminfo])
     #nmeas = np.sum(iminfo['nmeas'])
     meastab = Table(np.zeros(nmeas,dtype=np.dtype(dt)))
-    for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE, "dxerr", "dyerr"):
+    for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE, "dxerr", "dyerr",
+                 "visit_ra", "visit_dec"):
         meastab[name][:] = np.nan
     meascount = 0
     for i in range(nimages):
@@ -1292,6 +1294,10 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                 corrected_ra, corrected_dec = projection.to_world(np.column_stack((cx, cy))).T
             measurements['dra'][:] = (corrected_ra - ra + 180.0) % 360.0 - 180.0
             measurements['ddec'][:] = corrected_dec - dec
+            # The final flux pass resets dra/ddec; keep this visit's measured
+            # centroid on the sky for post-fit astrometric diagnostics.
+            measurements['visit_ra'][:] = corrected_ra % 360.0
+            measurements['visit_dec'][:] = corrected_dec
             if weighting == 'centroid':
                 covariance = _covariance_matrix(np.column_stack(
                     [result[name] for name in _PIXEL_COVARIANCE]))

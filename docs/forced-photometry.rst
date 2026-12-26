@@ -75,6 +75,18 @@ S/N from the first sweep, ``astrom_snr``, is below the threshold at their
 master position with no proper motion (``astrom_flag`` 3); only their
 fluxes are fitted. All three are off by default.
 
+The measurement columns ``visit_ra`` and ``visit_dec`` keep each visit's
+last measured centroid on the sky (``dra`` and ``ddec`` are reset by the
+final flux pass). With the sky centroid covariances they are the input to
+``prometheus.dcr.fit_dcr``, which measures differential chromatic
+refraction: one coefficient per band (mas per magnitude of colour per unit
+tan z, along the direction to the zenith) and optionally a translation per
+exposure, solved jointly with every star's position and proper motion.
+``prometheus.dcr.refraction_geometry`` gives tan z and the zenith
+direction for a site (CTIO by default) and ``prometheus.dcr.dcr_shift``
+evaluates the model. See ``DCR_PLAN.md`` for the scheme. Applying the
+correction inside ``forced`` is not implemented yet.
+
 ``objects.meta['sweep_log']`` has one entry per sweep with the number of
 active sources failing the position test only, the flux test only, both,
 or with a non-finite chi-square, and (source step control) how many moves

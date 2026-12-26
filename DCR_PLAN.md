@@ -1,6 +1,15 @@
 # Differential chromatic refraction (DCR) in Prometheus forced astrometry: proposed scheme
 
-Status: design proposal, not implemented. Branch `review-v2.2.6`, 2026-12-26.
+Status (2026-12-26, branch `review-v2.2.6`):
+- **Done:** measurement code `prometheus/dcr.py` (`refraction_geometry`, `dcr_shift`, `fit_dcr`), and `forced()` now keeps the per-visit centroids (`visit_ra`, `visit_dec`).
+- **Validated on simulations** (`tests/test_dcr.py`):
+  - k recovered with calibrated pulls;
+  - translations recovered up to the gauge;
+  - quadratic term recovered;
+  - outliers clipped;
+  - end to end through `forced()` on simulated images with injected DCR (k = 50 mas/mag recovered as 50.1 ± 0.2, three seeds);
+  - fitting residuals from tracks fitted without DCR biases k low, as expected (§4).
+- **Not done:** applying the correction inside `forced()` (§5 hooks 2–3), and any run on real data.
 
 ## 1. Why it matters
 
