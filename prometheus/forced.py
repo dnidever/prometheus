@@ -36,6 +36,11 @@ except ImportError:
     forced_bilinear_lookup = False
 
 _PIXEL_COVARIANCE = ('cov_xx', 'cov_xy', 'cov_yy')
+# Internal measurement columns for step_control='source': each visit's
+# chi-square with the source at its trial and at its reference (last
+# accepted) position, over one box in the same residual image. Removed
+# before forced() returns.
+_STEP_CHISQ = ('_step_chisq_trial', '_step_chisq_ref')
 _SKY_COVARIANCE = ('cov_east_east', 'cov_east_north', 'cov_north_north')
 _MAG_PER_LN = 2.5 / np.log(10)
 # astrom_flag values in the object table.
@@ -506,7 +511,7 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
 
 
 def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
-                  raw_steps=False):
+                  raw_steps=False, references=None):
     data = resid.data
     if recenter and raw_steps:
         kernels = (forced_recenter_raw_f64, forced_recenter_raw_f32)
@@ -547,10 +552,14 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
         coarse = lookup_args[:4] or (np.empty(0), 0, 0, 0.0)
         previous = np.empty(0) if old_positions is None else old_positions
         lookup_args = (*coarse, previous, *lookup_args[4:])
+    extra = {}
+    if recenter and raw_steps and references is not None:
+        extra = dict(reference_x=np.ascontiguousarray(references[:, 0], dtype=float),
+                     reference_y=np.ascontiguousarray(references[:, 1], dtype=float))
     fitted = kernel(
         data, weights, meastab['x'], meastab['y'], meastab['amp'], stars,
         fitradius, psf_type, psf.params, psf.radius, osamp,
-        *lookup_args,
+        *lookup_args, **extra
     )
     if fitted is None:
         return None
@@ -562,6 +571,10 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
     if recenter and set(_PIXEL_COVARIANCE).issubset(out.colnames):
         for j, name in enumerate(_PIXEL_COVARIANCE):
             out[name][stars] = results[:, 6 + j] if results.shape[1] >= 9 else np.nan
+    if recenter and raw_steps and set(_STEP_CHISQ).issubset(out.colnames) \
+            and results.shape[1] >= 11:
+        for k, name in enumerate(_STEP_CHISQ):
+            out[name][stars] = results[:, 9 + k]
     data[:] = updated
     psf.niter += (3 if recenter else 2) * len(stars)
     return out, resid
@@ -1220,7 +1233,7 @@ class _ExposureStore:
 
 def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                   projection_mode, projection_tolerance, weighting, selected=None,
-                  raw_steps=False):
+                  raw_steps=False, reference=None):
     """Update one residual image and record independent centroid corrections.
 
     ``selected`` is the boolean mask of this exposure's measurement rows
@@ -1228,6 +1241,9 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
     reports full Gauss-Newton centroid steps with no per-exposure line
     search or step limit (source-level step control); the Python fallback,
     used only when the native kernel is unavailable, still limits its steps.
+    ``reference`` (raw_steps only) holds the same sources at their last
+    accepted tracks; the kernel then reports each visit's chi-square at the
+    trial and at the reference position for the step acceptance test.
     """
     if not len(measurements):
         return
@@ -1252,8 +1268,13 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         if 'fitradius' not in info:
             info['fitradius'] = 0.5 * psf.fwhm()
         fitradius = info['fitradius']
+        references = None
+        if raw_steps and recenter and reference is not None:
+            *_, ref_x, ref_y = compute_image_coordinates(
+                reference, wcs, epoch, refepoch, projection=projection)
+            references = np.column_stack((ref_x, ref_y))
         native = _solve_native(psf, residual, proposed, fitradius, recenter, old_positions,
-                               raw_steps=raw_steps)
+                               raw_steps=raw_steps, references=references)
         if native is not None:
             result, residual = native
         else:
@@ -1280,6 +1301,9 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         measurements['damp'][:] = result['amp'] - measurements['amp']
         for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
             measurements[name][:] = result[name]
+        if references is not None:
+            for name in _STEP_CHISQ:
+                measurements[name][:] = result[name]
         if recenter:
             for name in _PIXEL_COVARIANCE:
                 measurements[name][:] = result[name]
@@ -1309,15 +1333,19 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
             measurements['ddec'][:] = 0
 
 
-def _visit_totals(meastab, nobj):
-    """Per-source total chi-square and number of measured visits."""
-    npix = np.asarray(meastab['npix'], dtype=float)
-    chisq = np.asarray(meastab['chisq'], dtype=float)
-    good = (npix > 0) & np.isfinite(chisq)
+def _paired_totals(meastab, nobj):
+    """Per-source totals of the trial and reference step chi-squares.
+
+    Only visits with both values count, so the two sums cover the same
+    visits; the third return value is that number of visits.
+    """
+    trial = np.asarray(meastab[_STEP_CHISQ[0]], dtype=float)
+    ref = np.asarray(meastab[_STEP_CHISQ[1]], dtype=float)
+    good = (np.asarray(meastab['npix']) > 0) & np.isfinite(trial) & np.isfinite(ref)
     owners = np.asarray(meastab['objindex'])[good]
-    total = np.bincount(owners, weights=chisq[good] * npix[good], minlength=nobj)
-    count = np.bincount(owners, minlength=nobj)
-    return total, count
+    return (np.bincount(owners, weights=trial[good], minlength=nobj),
+            np.bincount(owners, weights=ref[good], minlength=nobj),
+            np.bincount(owners, minlength=nobj))
 
 
 def _mean_chisq(meastab, nobj):
@@ -1345,13 +1373,17 @@ def _combined_snr(meastab, nobj):
 class _SourceSteps:
     """Source-level step limiting and acceptance for forced astrometry.
 
-    Each sweep measures every source's total chi-square at its current
-    track. review() compares it with the chi-square at the last accepted
-    track: if it rose (by more than 1e-3 plus a 1e-8 fraction, so rounding
-    does not count), the last move is halved (undone after three halvings)
-    and the step limit halved. limit() caps the move proposed by the
-    combined fit. Moves are held as east/north mas offsets and mas/yr
-    motion changes from the accepted track.
+    Each sweep measures, in every exposure, a source's chi-square with it at
+    its current (trial) track and at its last accepted (reference) track,
+    over the same pixel box in the same residual image (see reference()).
+    review() sums both over the visits: if the trial total is higher (by
+    more than 1e-3 plus a 1e-8 fraction, so rounding does not count), the
+    last move is halved (undone after three halvings) and the step limit
+    halved. Comparing within one sweep keeps neighbours' moves and the
+    moving fit box out of the test; a faint source's real improvement is
+    smaller than either. limit() caps the move proposed by the combined
+    fit. Moves are held as east/north mas offsets and mas/yr motion changes
+    from the accepted track.
     """
     _MAX_HALVINGS = 3
 
@@ -1361,8 +1393,6 @@ class _SourceSteps:
         self.span = span
         self.limit_mas = np.full(n, self.base_limit)
         self.have_ref = np.zeros(n, dtype=bool)
-        self.ref_chi2 = np.zeros(n)
-        self.ref_count = np.zeros(n, dtype=int)
         self.ref_track = np.zeros((n, 4))   # ra, dec (deg), pmra, pmdec
         self.step = np.zeros((n, 4))        # east, north (mas), dpmra, dpmdec
         self.halvings = np.zeros(n, dtype=int)
@@ -1382,11 +1412,17 @@ class _SourceSteps:
         objects['cenpmra'][rows] = ref[:, 2] + self.step[rows, 2]
         objects['cenpmdec'][rows] = ref[:, 3] + self.step[rows, 3]
 
+    def reference(self, objects):
+        """objects with each source's track set to its last accepted one."""
+        track = np.where(self.have_ref[:, None], self.ref_track,
+                         self._track(objects, slice(None)))
+        return Table(track, names=('cenra', 'cendec', 'cenpmra', 'cenpmdec'))
+
     def review(self, objects, meastab, fit_now):
         """Accept or reject the last move of each source in fit_now."""
-        total, count = _visit_totals(meastab, len(objects))
-        worse = (fit_now & self.have_ref & (count == self.ref_count) & (count > 0)
-                 & (total > self.ref_chi2 * (1 + 1e-8) + 1e-3))
+        trial, ref, count = _paired_totals(meastab, len(objects))
+        worse = (fit_now & self.have_ref & (count > 0)
+                 & (trial > ref * (1 + 1e-8) + 1e-3))
         rejected = worse & np.any(self.step != 0, axis=1)
         rows = np.flatnonzero(rejected)
         if rows.size:
@@ -1398,8 +1434,6 @@ class _SourceSteps:
             self._place(objects, rows)
         accept = np.flatnonzero(fit_now & ~rejected)
         self.have_ref[accept] = True
-        self.ref_chi2[accept] = total[accept]
-        self.ref_count[accept] = count[accept]
         self.ref_track[accept] = self._track(objects, accept)
         self.halvings[accept] = 0
         grow = accept[self.have_ref[accept]]
@@ -1493,8 +1527,11 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     exposure's full Gauss-Newton step, combines them, limits the combined
     move (position change plus span times the motion change) to
     step_limit_mas (default half the median pixel scale), and accepts it
-    only if the source's total chi-square over all exposures, measured on
-    the next sweep, does not rise. A rejected move is halved (at most three
+    only if the source's total chi-square over all exposures does not rise.
+    The next sweep measures each exposure's chi-square at the new and at
+    the last accepted track over the same pixels in the same residual
+    image, so neither the moving fit box nor neighbours' changes between
+    sweeps enter the comparison. A rejected move is halved (at most three
     times, then undone) and that source's step limit halved; an accepted
     move doubles the limit back toward step_limit_mas.
 
@@ -1596,10 +1633,14 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
             scales = [np.mean(proj_plane_pixel_scales(info['wcs'])) * 3.6e6 for info in iminfo]
             step_limit_mas = 0.5 * float(np.median(scales))
         step_state = _SourceSteps(objects, step_limit_mas, span)
+        for name in _STEP_CHISQ:
+            measurements[name] = np.full(len(measurements), np.nan)
     with ExitStack() as storage:
         store = _ExposureStore(storage, int(ram_budget_mib * 1024**2), scratch_dir)
         for iteration in range(maxiter + 2):
             final = iteration > maxiter or settled
+            reference = (step_state.reference(objects)
+                         if source_steps and iteration > 0 and not final else None)
             for i, info in enumerate(iminfo):
                 start = info['startmeas']
                 rows = measurements[start:start + info['nmeas']]
@@ -1617,7 +1658,9 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                               projection_mode=projection_mode,
                               projection_tolerance=projection_tolerance_mas,
                               weighting=astrometry_weighting,
-                              selected=selected, raw_steps=source_steps)
+                              selected=selected, raw_steps=source_steps,
+                              reference=None if reference is None
+                              else reference[fitted['objindex']])
                 if selected is not None:
                     rows[selected] = fitted
             if final:
@@ -1733,4 +1776,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
         rows['flux'][measured] = rows['amp'][measured] * normalization
         rows['fluxerr'][measured] = rows['amp_error'][measured] * normalization
     measurements = make_magnitudes(measurements, iminfo)
+    for name in _STEP_CHISQ:
+        if name in measurements.colnames:
+            measurements.remove_column(name)
     return average_photometry(objects, measurements, indices, iminfo), measurements

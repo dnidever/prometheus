@@ -414,16 +414,79 @@ def test_raw_kernel_reports_unlimited_step_and_fixed_position_amplitude():
     assert raw['cov_xx'][0] > 0 and raw['cov_yy'][0] > 0
 
 
+def test_raw_kernel_pairs_trial_and_reference_chisq_on_one_box():
+    # Source steps are judged by the chi-square at the trial and at the
+    # reference position over one box in one residual image. A box that
+    # follows the trial position swaps pixel rows in and out, and the jump
+    # hid faint sources' improvements (frozen proper motions in LMC tests).
+    if forced.forced_recenter_raw_f64 is None:
+        pytest.skip("C++ raw forced kernel is unavailable")
+    from astropy.table import Table
+    from prometheus import groupfit_cpp, models
+    rng = np.random.default_rng(1)
+    psf = models.PSFGaussian([3.4, 3.5, 0.0], npix=25)
+    signal = np.full((61, 61), 300.0)
+    psf.add(signal, Table({'amp': [300.0], 'x': [30.3], 'y': [30.2], 'sky': [0.0]}), nocopy=True)
+    image = rng.poisson(signal) + rng.normal(0, 6, signal.shape) - 300.0
+    weights = 1 / (signal + 36)
+    psf_type, osamp, lookup = groupfit_cpp.native_psf(psf, forced.forced_bilinear_lookup)
+    trial, ref, own = [], [], []
+    for shift in np.linspace(-0.9, 0.9, 19):
+        _, out = forced.forced_recenter_raw_f64(
+            image.copy(), weights, np.array([30.3 + shift]), np.array([30.2]), np.zeros(1),
+            np.array([0]), psf.fwhm(), psf_type, psf.params, psf.radius, osamp, *lookup,
+            reference_x=np.array([30.3]), reference_y=np.array([30.2]))
+        trial.append(out[0, 9])
+        ref.append(out[0, 10])
+        own.append(out[0, 2] * out[0, 3])
+    trial, ref, own = map(np.asarray, (trial, ref, own))
+    np.testing.assert_allclose(ref, ref[9], rtol=1e-10)    # independent of the trial
+    assert trial[9] == pytest.approx(ref[9], rel=1e-10)    # same position, same value
+    assert np.argmin(trial) in (9, 10)                      # minimum near the truth
+    curvature = np.diff(trial, 2)
+    assert np.all(curvature > 0) and curvature.max() < 3 * np.median(curvature)
+    assert np.abs(np.diff(own, 2)).max() > 5 * np.median(curvature)    # the old jumps
+    with pytest.raises(ValueError):
+        forced.forced_recenter_raw_f64(
+            image.copy(), weights, np.array([30.3]), np.array([30.2]), np.zeros(1),
+            np.array([0]), psf.fwhm(), psf_type, psf.params, psf.radius, osamp, *lookup,
+            reference_x=np.array([30.3, 1.0]), reference_y=np.array([30.2, 1.0]))
+
+
+def test_forced_source_steps_recover_low_snr_proper_motion(tmp_path):
+    # Faint sources start at zero proper motion. Source-level steps must
+    # reach the same motions as per-visit steps rather than stalling near
+    # the start (LMC regression: faint motions stayed at 0.0).
+    from test_dcr import _image_survey
+    files, master, epoch, _ = _image_survey(
+        tmp_path, np.random.default_rng(0), nstar=25, nexp=12, k=0.0,
+        translation_sigma=0.0, amp=50.0, pm=(40.0, -24.0))
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=30)
+    visit, _ = forced.forced(files, **options)
+    source, meas = forced.forced(files, step_control='source', **options)
+    assert np.median(source['astrom_snr']) < 60 and np.all(source['pm_fitted'])
+    assert not set(forced._STEP_CHISQ) & set(meas.colnames)
+    for name in ('cenpmra', 'cenpmdec'):
+        pull = (source[name] - visit[name]) / visit[name + 'err']
+        assert abs(np.mean(pull)) < 0.25, name
+    assert abs(np.mean(source['cenpmra']) - 40.0) < 3 * np.median(source['cenpmraerr']) / 5
+    assert abs(np.mean(source['cenpmdec']) + 24.0) < 3 * np.median(source['cenpmdecerr']) / 5
+    assert np.median(source['niter']) <= 12
+
+
 def _steps_table(n=2):
     from astropy.table import Table
     return Table({'cenra': np.full(n, 10.0), 'cendec': np.full(n, -60.0),
                   'cenpmra': np.zeros(n), 'cenpmdec': np.zeros(n)})
 
 
-def _chi2_meas(values):
+def _chi2_meas(trial, ref=10.0):
+    """One visit per source with its trial and reference step chi-squares."""
     from astropy.table import Table
-    return Table({'objindex': np.arange(len(values)), 'npix': np.ones(len(values), int),
-                  'chisq': np.asarray(values, float)})
+    trial = np.asarray(trial, float)
+    return Table({'objindex': np.arange(len(trial)), 'npix': np.ones(len(trial), int),
+                  forced._STEP_CHISQ[0]: trial,
+                  forced._STEP_CHISQ[1]: np.broadcast_to(np.asarray(ref, float), trial.shape)})
 
 
 def test_source_steps_limit_and_reject():
@@ -459,7 +522,7 @@ def test_source_steps_limit_and_reject():
     # Rounding-level rises are not rejections.
     objects['cenpmra'][1] = 1.0
     steps.limit(objects.copy(), objects, fit_now)
-    assert not np.any(steps.review(objects, _chi2_meas([12., 9.0 + 1e-6]), fit_now))
+    assert not np.any(steps.review(objects, _chi2_meas([12., 9.0 + 1e-6], [12., 9.0]), fit_now))
 
 
 def u_mas():

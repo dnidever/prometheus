@@ -65,8 +65,11 @@ full Gauss-Newton step, linearized at the best amplitude for the current
 position. The combined fit proposes one move per source, limited to
 ``step_limit_mas`` (default half the median pixel scale) for the position
 change plus the time span times the proper-motion change. A move is kept
-only if the source's total chi-square over all exposures, measured on the
-next sweep, does not rise. A rejected move is halved, at most three times,
+only if the source's total chi-square over all exposures does not rise. On
+the next sweep each exposure measures the chi-square with the source at the
+new and at the last accepted track, over the same pixels in the same
+residual image, so the comparison is not swayed by the fitting box moving
+or by neighbours changing between sweeps. A rejected move is halved, at most three times,
 then undone, and that source's step limit is halved; each accepted move
 doubles the limit back up. ``position_prior_mas`` adds a Gaussian prior of
 that width pulling each source toward its master position (centroid

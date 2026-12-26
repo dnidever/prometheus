@@ -196,8 +196,13 @@ def test_naive_residual_fit_is_biased_but_joint_fit_is_not():
     assert naive < 0.9 * 50.0
 
 
-def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.0):
-    """FITS exposures whose star positions carry injected DCR (one band)."""
+def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.0,
+                  amp=None, pm=None):
+    """FITS exposures whose star positions carry injected DCR (one band).
+
+    amp and pm, if given, set every star's PSF amplitude and proper motion
+    (mas/yr, east and north) instead of random values.
+    """
     from astropy.io import fits
     from astropy.wcs import WCS
     from prometheus import models
@@ -208,9 +213,9 @@ def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.
     east = ((gx.ravel()[:nstar] - (side - 1) / 2) * 6.5 + rng.uniform(-1, 1, nstar)) * u.arcsec
     north = ((gy.ravel()[:nstar] - (side - 1) / 2) * 6.5 + rng.uniform(-1, 1, nstar)) * u.arcsec
     truth = center.spherical_offsets_by(east, north)
-    pm = rng.normal(0, 2.0, (nstar, 2))
+    pm = rng.normal(0, 2.0, (nstar, 2)) if pm is None else np.tile(np.asarray(pm, float), (nstar, 1))
     color = rng.uniform(-0.5, 1.7, nstar)
-    amps = rng.uniform(8000, 30000, nstar)
+    amps = rng.uniform(8000, 30000, nstar) if amp is None else np.full(nstar, float(amp))
     nights = np.floor(refepoch + rng.uniform(-3, 3, nexp) * 365.25) + 0.5
     hours = rng.uniform(-3.5, 3.5, nexp) * 15.0
     jd = np.array([_jd_at_hour_angle(n, h, LMC[0]) for n, h in zip(nights, hours)])

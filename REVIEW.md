@@ -169,7 +169,17 @@ Original note:
 - **Caveat, bright stars:** with PSF mismatch and an undetectable companion, source step control follows the falling χ² to a minimum where the companion takes up mismatch light and the bright star shifts by about 10 mas. Visit step control avoided that only because the companion wandered off.
 - **Prior and hold:** the 30 mas prior barely helps there, because the companions' formal errors are small. `min_astrometric_snr=5` halves the companion drift (149 → 85 mas). Many of these companions reach S/N 5–30 by soaking up mismatch light.
 - **Verdict:** source step control fixes convergence and isolated-source drift. Faint companions of bright stars still need a better PSF, or a test for unresolved companions.
-- Not yet tried on the LMC data.
+- **LMC test (2026-12-26, B = source):** unconverged sources fell from 13.6% to 0.2%, but faint proper motions stayed near their starting 0.0 (median cenpmra r 21–22: 1.96 visit vs 0.01 source; Gaia G 20–21 dPMra −0.17 vs −1.24).
+- **Cause (fixed):** acceptance compared a source's χ² total with the total from an earlier sweep. Two things change between sweeps besides the source's own step:
+  - its fitting box, which follows the trial position, swaps whole pixel rows in and out (χ² jumps of about 20–50 for a box of about 320 pixels);
+  - neighbours move and change their fluxes.
+
+  For faint sources both are larger than the real improvement, so their steps were rejected and they stalled near the start. On isolated mocks at combined S/N about 50 with an injected 40 mas/yr motion, the mean motion came out at 0.7 of the truth, and the pulls had SD 0.72.
+- **Fix:** the raw kernels now also return each visit's χ² at the trial track and at the last accepted track, over one box centred on the accepted position in the same residual image (`reference_x`/`reference_y`, columns 9 and 10). `_SourceSteps.review` compares those paired totals.
+  - Same mocks: source and visit motions agree to within 0.1σ on average, against −0.5 to −0.7σ before.
+  - Median sweeps went from 16–21 to 6–10.
+  - Tests: `test_raw_kernel_pairs_trial_and_reference_chisq_on_one_box` and `test_forced_source_steps_recover_low_snr_proper_motion`, which fails under the old rule.
+  - The stress table above predates this fix and was not rerun.
 
 ### 14. `update_object` Cholesky raises on degenerate covariances. Critical, fixed.
 - Code: `forced.py:631`, `:698`.

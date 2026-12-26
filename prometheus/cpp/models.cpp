@@ -2961,7 +2961,21 @@ py::object forced_amplitudes(
     int psf_type, const DoubleArray& shape, double radius, int osamp,
     const DoubleArray& lookup_data, py::ssize_t lookup_image_ny, py::ssize_t lookup_image_nx,
     double lookup_radius, const DoubleArray& old_positions, const DoubleArray& lookup_fine,
-    double core_full, double core_outer) {
+    double core_full, double core_outer, const DoubleArray& reference_x,
+    const DoubleArray& reference_y) {
+    // Raw steps also report two chi-squares over one fitting box centred on
+    // each source's reference (last accepted) position, both in this
+    // residual image: column 9 with the source at its trial position and
+    // column 10 with it at the reference position (amplitude refit at each).
+    // Their difference judges the step with the same pixels and the same
+    // neighbour models. Without references both use the star's own box and
+    // position.
+    const bool referenced = Raw && reference_x.size() > 0;
+    if (referenced && (reference_x.ndim() != 1 || reference_y.ndim() != 1 ||
+                       reference_x.size() != x.size() || reference_y.size() != x.size())) {
+        throw py::value_error("Forced reference positions must match the source positions");
+    }
+    constexpr py::ssize_t ncol = Raw ? 11 : (Recenter ? 9 : 4);
     if (image.ndim() != 2 || weights.ndim() != 2 ||
         weights.shape(0) != image.shape(0) || weights.shape(1) != image.shape(1) ||
         x.ndim() != 1 || y.ndim() != 1 || amplitude.ndim() != 1 || stars.ndim() != 1 ||
@@ -2981,7 +2995,7 @@ py::object forced_amplitudes(
     }
     // Keep the original image intact if any source needs the Python fallback.
     py::array_t<Real> residual({ny, nx}, image.data());
-    DoubleArray result({stars.size(), Recenter ? py::ssize_t{9} : py::ssize_t{4}});
+    DoubleArray result({stars.size(), ncol});
     auto out = result.mutable_unchecked<2>();
     auto* data = residual.mutable_data();
     const auto* weight = weights.data();
@@ -3050,7 +3064,7 @@ py::object forced_amplitudes(
         }
         const double xc = x.data()[star], yc = y.data()[star], old_amp = amplitude.data()[star];
         if (!inside(xc, yc) && relocate) {
-            for (int k = 0; k < (Recenter ? 9 : 4); ++k) {
+            for (py::ssize_t k = 0; k < ncol; ++k) {
                 out(i, k) = 0.0;
             }
             continue;
@@ -3161,7 +3175,7 @@ py::object forced_amplitudes(
         }
         if (!(hessian > 0)) {
             // No weighted pixels: record an empty measurement (npix = 0).
-            for (int k = 0; k < (Recenter ? 9 : 4); ++k) {
+            for (py::ssize_t k = 0; k < ncol; ++k) {
                 out(i, k) = 0.0;
             }
             continue;
@@ -3179,6 +3193,57 @@ py::object forced_amplitudes(
             out(i, 4) = dx;
             out(i, 5) = dy;
             std::copy(centroid_covariance.begin(), centroid_covariance.end(), &out(i, 6));
+        }
+        if constexpr (Raw) {
+            double rx = referenced ? reference_x.data()[star] : xc;
+            double ry = referenced ? reference_y.data()[star] : yc;
+            if (!std::isfinite(rx) || !std::isfinite(ry) || !inside(rx, ry)) {
+                rx = xc;
+                ry = yc;
+            }
+            const auto box = forced_box(rx, ry, fit_radius, nx, ny);
+            const auto trial_model = [&](py::ssize_t ix, py::ssize_t iy) {
+                return iy >= footprint.y0 && iy < footprint.y1 && ix >= footprint.x0 && ix < footprint.x1
+                    ? unit[(iy - footprint.y0) * width + ix - footprint.x0] : 0.0;
+            };
+            // Profile chi-square over the reference box for a unit model.
+            const auto box_chisq = [&](auto model_at) {
+                double dot = 0, norm2 = 0;
+                for (auto iy = box.y0; iy < box.y1; ++iy) {
+                    for (auto ix = box.x0; ix < box.x1; ++ix) {
+                        const auto pixel = iy * nx + ix;
+                        const double model = model_at(ix, iy);
+                        dot += weight[pixel] * model * data[pixel];
+                        norm2 += weight[pixel] * model * model;
+                    }
+                }
+                const double a = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
+                double total = 0;
+                for (auto iy = box.y0; iy < box.y1; ++iy) {
+                    for (auto ix = box.x0; ix < box.x1; ++ix) {
+                        const auto pixel = iy * nx + ix;
+                        const double error = data[pixel] - a * model_at(ix, iy);
+                        total += weight[pixel] * error * error;
+                    }
+                }
+                return std::isfinite(total) ? total : std::numeric_limits<double>::quiet_NaN();
+            };
+            out(i, 9) = box_chisq(trial_model);
+            if (rx == xc && ry == yc) {
+                out(i, 10) = out(i, 9);
+            } else {
+                const auto ref_footprint = forced_box(rx, ry, radius, nx, ny);
+                const auto ref_width = ref_footprint.x1 - ref_footprint.x0;
+                std::vector<double> ref_unit(ref_width * (ref_footprint.y1 - ref_footprint.y0));
+                sample_footprint(rx, ry, ref_footprint, [&](auto ix, auto iy, double value) {
+                    ref_unit[(iy - ref_footprint.y0) * ref_width + ix - ref_footprint.x0] = value;
+                });
+                out(i, 10) = box_chisq([&](py::ssize_t ix, py::ssize_t iy) {
+                    return iy >= ref_footprint.y0 && iy < ref_footprint.y1 &&
+                           ix >= ref_footprint.x0 && ix < ref_footprint.x1
+                        ? ref_unit[(iy - ref_footprint.y0) * ref_width + ix - ref_footprint.x0] : 0.0;
+                });
+            }
         }
         // The outer astrometry loop consumes dx/dy. This residual still
         // substitutes the new amplitude at the catalog coordinates.
@@ -3455,7 +3520,8 @@ PYBIND11_MODULE(_models_cpp, module) {
                    py::arg("lookup_data") = DoubleArray(0), py::arg("lookup_image_ny") = 0,
                    py::arg("lookup_image_nx") = 0, py::arg("lookup_radius") = 0.,
                    py::arg("old_positions") = DoubleArray(0), py::arg("lookup_fine") = DoubleArray(0),
-                   py::arg("core_full") = 0., py::arg("core_outer") = 0.);
+                   py::arg("core_full") = 0., py::arg("core_outer") = 0.,
+                   py::arg("reference_x") = DoubleArray(0), py::arg("reference_y") = DoubleArray(0));
     };
     bind_forced("forced_amplitudes_f32", &forced_amplitudes<float>);
     bind_forced("forced_amplitudes_f64", &forced_amplitudes<double>);
