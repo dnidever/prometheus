@@ -42,6 +42,20 @@ sweeps. A sweep that fails either test resets the consecutive count.
   amplitude, its uncertainty, and 1 count. The default factor is 0.001
   (0.1%).
 
+These absolute tolerances suit bright, isolated sources. A faint source in
+a crowded field can have centroid errors of tens of mas, and its fit moves
+by a few mas each sweep as its neighbours are refitted, so it may never get
+below 1 mas and instead runs to ``maxiter``. Set ``relative_tolerance`` (for
+example 0.1) to also accept changes below that fraction of the source's own
+uncertainty: the position test then uses the larger of
+``position_tolerance`` and ``relative_tolerance`` times the combined
+position error and span-scaled proper-motion error (``cenraerr``,
+``cendecerr``, ``cenpmraerr``, ``cenpmdecerr``), and the flux test uses the
+larger of the absolute limit and ``relative_tolerance`` times
+``amp_error``. Bright sources are judged as before. Sources without finite
+astrometric errors use the absolute tolerance alone. The option is off by
+default and is recorded in ``objects.meta['relative_tolerance']``.
+
 Frozen source models remain in the exposure residuals. The final flux pass
 includes every source. Set ``freeze_converged=False`` to revisit every
 source on each sweep.

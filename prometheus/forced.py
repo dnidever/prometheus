@@ -1258,12 +1258,24 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
             measurements['ddec'][:] = 0
 
 
+def _position_sigma(objtab, span):
+    """Combined position and span-scaled motion uncertainty in mas; 0 if unknown."""
+    position = np.hypot(np.asarray(objtab['cenraerr'], dtype=float),
+                        np.asarray(objtab['cendecerr'], dtype=float))
+    motion = np.hypot(np.asarray(objtab['cenpmraerr'], dtype=float),
+                      np.asarray(objtab['cenpmdecerr'], dtype=float))
+    motion = np.where(np.isfinite(motion), motion, 0.0)
+    sigma = np.hypot(position, span * motion)
+    return np.where(np.isfinite(sigma), sigma, 0.0)
+
+
 def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            verbose=True, *, minfitpm=3, mindeltat=365.25,
            position_tolerance=0.001, flux_tolerance=0.001, scratch_dir=None,
            ram_budget_mib=256, projection_mode='exact', projection_tolerance_mas=0.1,
            astrometry_weighting='centroid', master_method='catalog', master_options=None,
-           freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None):
+           freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None,
+           relative_tolerance=None):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1271,6 +1283,15 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     reference epoch is the mean observation date. Position convergence is
     measured in arcseconds across the observing span. Flux convergence is
     measured relative to amplitude or its uncertainty, whichever is larger.
+
+    relative_tolerance, if set, also accepts changes below that fraction of
+    the source's own uncertainty: a position change (plus span times the
+    motion change) below relative_tolerance times the combined position and
+    span-scaled motion error, and a flux change below relative_tolerance
+    times amp_error. The absolute tolerances still apply, so bright sources
+    are judged as before; faint or crowded sources whose fits jitter well
+    inside their errors are allowed to converge. Sources without finite
+    astrometric errors use the absolute tolerance alone.
 
     Cache up to ram_budget_mib MiB of residual and inverse-variance planes in RAM.
     Exposures that do not fit spill to temporary files under scratch_dir
@@ -1312,6 +1333,9 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
         raise ValueError('astrometric_floor_mas must be finite and non-negative')
     if astrometry_clip is not None and not (np.isfinite(astrometry_clip) and astrometry_clip > 0):
         raise ValueError('astrometry_clip must be None or a positive number of sigma')
+    if relative_tolerance is not None and not (np.isfinite(relative_tolerance)
+                                               and relative_tolerance > 0):
+        raise ValueError('relative_tolerance must be None or a positive fraction of sigma')
     if projection_mode not in ('exact', 'affine', 'polynomial'):
         raise ValueError('projection_mode must be exact, affine or polynomial')
     if not 0 < projection_tolerance_mas < np.inf:
@@ -1392,11 +1416,18 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
             motion_change = np.hypot(current['cenpmra'] - previous['cenpmra'],
                                      current['cenpmdec'] - previous['cenpmdec'])
             stable = old.separation(new).arcsec + span * motion_change / 1000
+            limit = np.full(len(current), position_tolerance)
             scale = np.maximum(np.maximum(measurements['amp'], measurements['amp_error']), 1)
-            bad = np.abs(measurements['damp']) > flux_tolerance * scale
+            flux_limit = flux_tolerance * scale
+            if relative_tolerance is not None:
+                limit = np.maximum(limit, _position_sigma(current, span) * relative_tolerance / 1000)
+                amp_error = np.asarray(measurements['amp_error'], dtype=float)
+                amp_error = np.where(np.isfinite(amp_error), amp_error, 0.0)
+                flux_limit = np.maximum(flux_limit, relative_tolerance * amp_error)
+            bad = np.abs(measurements['damp']) > flux_limit
             flux_unstable = np.zeros(len(objects), dtype=bool)
             flux_unstable[measurements['objindex'][bad]] = True
-            converged = ((stable < position_tolerance) & ~flux_unstable[active]
+            converged = ((stable < limit) & ~flux_unstable[active]
                          & np.isfinite(current['chisq']))
             objects['converged'][active] = converged
             objects['niter'][active] = iteration
@@ -1413,6 +1444,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     objects.meta['astrometry_weighting'] = astrometry_weighting
     objects.meta['astrometric_floor_mas'] = float(astrometric_floor_mas)
     objects.meta['astrometry_clip'] = astrometry_clip
+    objects.meta['relative_tolerance'] = relative_tolerance
     objects.meta['projection_mode'] = projection_mode
     objects.meta['projection_exposures'] = sum(info.get('projection') is not None for info in iminfo)
     objects.meta.update(residual_ram_bytes=store.ram_bytes,

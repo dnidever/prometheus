@@ -327,3 +327,50 @@ def test_forced_accepts_floor_and_clip(tmp_path):
     a = SkyCoord(plain['cenra'], plain['cendec'], unit='deg')
     b = SkyCoord(objects['cenra'], objects['cendec'], unit='deg')
     assert np.max(a.separation(b).mas) < 5
+
+
+def test_relative_tolerance_lets_jittering_sources_converge(tmp_path):
+    # Absolute tolerances far below any source's uncertainty stand in for
+    # faint, crowded sources: the noiseless mock only meets them once the fit
+    # has settled to rounding level, after maxiter here. The error-relative tolerance accepts sub-sigma changes.
+    files, master, epoch, *_ = make_mock_exposures(tmp_path)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=8,
+                   position_tolerance=1e-9, flux_tolerance=1e-12)
+    with pytest.raises(ValueError):
+        forced.forced(files, relative_tolerance=0, **options)
+    with pytest.raises(ValueError):
+        forced.forced(files, relative_tolerance=np.nan, **options)
+    strict, _ = forced.forced(files, **options)
+    assert not np.any(strict['converged'])
+    assert np.all(strict['niter'] == options['maxiter'])
+    relaxed, _ = forced.forced(files, relative_tolerance=0.1, **options)
+    assert relaxed.meta['relative_tolerance'] == 0.1
+    assert strict.meta['relative_tolerance'] is None
+    assert np.all(relaxed['converged'])
+    assert np.all(relaxed['niter'] < options['maxiter'])
+    # The early stop does not move anything by more than a small fraction of sigma.
+    from astropy.coordinates import SkyCoord
+    a = SkyCoord(strict['cenra'], strict['cendec'], unit='deg')
+    b = SkyCoord(relaxed['cenra'], relaxed['cendec'], unit='deg')
+    sigma = np.hypot(relaxed['cenraerr'], relaxed['cendecerr'])
+    assert np.all(a.separation(b).mas < 0.5 * sigma)
+
+
+def test_position_sigma_ignores_missing_errors():
+    from astropy.table import Table
+    tab = Table({'cenraerr': [3., np.nan, 3.], 'cendecerr': [4., 1., 4.],
+                 'cenpmraerr': [np.nan, 1., 0.], 'cenpmdecerr': [np.nan, 1., 1.]})
+    sigma = forced._position_sigma(tab, 2.0)
+    assert sigma[0] == pytest.approx(5.0)
+    assert sigma[1] == 0.0
+    assert sigma[2] == pytest.approx(np.hypot(5.0, 2.0))
+
+
+def test_relative_tolerance_off_matches_default(tmp_path):
+    files, master, epoch, *_ = make_mock_exposures(tmp_path)
+    options = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=8)
+    a, am = forced.forced(files, **options)
+    b, bm = forced.forced(files, relative_tolerance=None, **options)
+    for name in ('cenra', 'cendec', 'cenpmra', 'cenpmdec', 'niter'):
+        assert np.array_equal(a[name], b[name])
+    assert np.array_equal(am['amp'], bm['amp'])

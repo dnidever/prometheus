@@ -138,7 +138,13 @@ Severity scale:
 - Centroid variance scales roughly as FWHM²/S/N², but the weights use S/N² only. This is the fallback path; centroid weighting is the default. The paper's mixed-seeing comparison of S/N and centroid weighting is partly a comparison against this weaker baseline.
 - Proposed fix: weight by S/N²/FWHM², with FWHM from `info['fitradius']`.
 
-### 13. The joint position–PM convergence test ignores the per-source span. Low.
+### 13. The convergence tolerances are absolute, so faint crowded sources never converge. Medium; option added.
+- **Update 2026-12-25 (LMC test):** in the 40-cutout LMC bar run about 16% of 20,395 sources hit maxiter=50 unconverged, with or without clipping: 9% at r=16, 22% at r=22; 45% with a neighbour within 1.5" against 15% beyond 3".
+- Cause: the position test is a fixed 1 mas (plus span × ΔPM) and the flux test fails a source if any one visit changes by more than 0.1% of max(amp, amp_error, 1), regardless of the source's uncertainty. Faint crowded sources (σ ≈ 30 mas) jitter by a few mas per sweep as neighbours are refitted and never pass.
+- Fix on the branch: new `forced(relative_tolerance=None)` option. When set (e.g. 0.1), the position limit is max(position_tolerance, f·σ), with σ the hypot of the position error and span × the PM error, and the flux limit per visit is max(absolute limit, f·amp_error). Off by default; recorded in `objects.meta`. Regression tests cover early convergence, missing errors and unchanged default behaviour.
+- Not yet tried on the LMC data.
+
+Original note:
 - Code: `forced.py:1119`, `:1162`.
 - `span` is the largest |t − refepoch| over all exposures, not over each source's own epochs. This is conservative, so it is fine.
 - Not a bug, but it matters for the paper text: frozen sources are not re-centred when their neighbours change later. The final pass refits only fluxes. The paper's description at line 376 is accurate.
