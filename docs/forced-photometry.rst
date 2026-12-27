@@ -85,6 +85,12 @@ final flux pass). With the sky centroid covariances they are the input to
 refraction: one coefficient per band (mas per magnitude of colour per unit
 tan z, along the direction to the zenith) and optionally a translation per
 exposure, solved jointly with every star's position and proper motion.
+With ``ccds`` (a CCD label per exposure) it also fits a constant colour
+slope for each band and CCD, for colour terms fixed to the focal plane
+such as lateral colour in the optics; these are relative (their mean over
+groups is not constrained). ``fixed_ccd_terms`` instead removes terms
+measured elsewhere, for example against Gaia with
+``validation/dcr_gaia_residuals.py``, in the same colour.
 ``prometheus.dcr.refraction_geometry`` gives tan z and the zenith
 direction for a site (CTIO by default) and ``prometheus.dcr.dcr_shift``
 evaluates the model. See ``DCR_PLAN.md`` for the scheme. Applying the

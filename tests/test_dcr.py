@@ -17,8 +17,13 @@ def _jd_at_hour_angle(night_jd, hour_angle, ra, lon=dcr.CTIO[1]):
 
 
 def simulate(rng, nstar=400, nexp=40, k=None, translation_sigma=5.0, sigma=(2.0, 12.0),
-             bands=('g', 'r'), quadratic=None, hour_angle_range=(-3.5, 3.5)):
-    """Per-visit centroids with injected DCR, motions, translations and noise."""
+             bands=('g', 'r'), quadratic=None, hour_angle_range=(-3.5, 3.5), ccd_terms=None):
+    """Per-visit centroids with injected DCR, motions, translations and noise.
+
+    ccd_terms, {ccd: (east, north)} mas per mag, adds a constant colour
+    slope per CCD; each exposure is assigned one of those CCDs at random,
+    so a star visits several (as with dithering).
+    """
     k = {'g': 50.0, 'r': 12.0} if k is None else k
     quadratic = {} if quadratic is None else quadratic
     refepoch = 2459800.5
@@ -33,6 +38,8 @@ def simulate(rng, nstar=400, nexp=40, k=None, translation_sigma=5.0, sigma=(2.0,
     hours = rng.uniform(*hour_angle_range, nexp) * 15.0
     jd = np.array([_jd_at_hour_angle(n, h, LMC[0]) for n, h in zip(nights, hours)])
     exp_band = [bands[j % len(bands)] for j in range(nexp)]
+    ccd_names = sorted(ccd_terms) if ccd_terms else ['N4']
+    exp_ccd = [ccd_names[i] for i in rng.integers(0, len(ccd_names), nexp)]
     trans = rng.normal(0, translation_sigma, (nexp, 2))
     # Catalog positions start a little off the truth, as forced output would.
     start = pos.spherical_offsets_by(rng.normal(0, 3, nstar) * u.mas,
@@ -46,6 +53,9 @@ def simulate(rng, nstar=400, nexp=40, k=None, translation_sigma=5.0, sigma=(2.0,
     k1 = np.array([k[exp_band[j]] for j in expo])
     k2 = np.array([quadratic.get(exp_band[j], 0.0) for j in expo])
     shift = dcr.dcr_shift(color[owner], tan_z, zenith, k1, k2, c0=0.6)
+    if ccd_terms:
+        const = np.array([ccd_terms[exp_ccd[j]] for j in expo])
+        shift = shift + const * (color[owner] - 0.6)[:, None]
     noise = rng.normal(0, 1, (owner.size, 2)) * star_sigma[owner, None]
     total = pm[owner] * years[:, None] + shift + trans[expo] + noise
     visits = pos[owner].spherical_offsets_by(total[:, 0] * u.mas, total[:, 1] * u.mas)
@@ -56,7 +66,7 @@ def simulate(rng, nstar=400, nexp=40, k=None, translation_sigma=5.0, sigma=(2.0,
                   'cov_east_east': var, 'cov_east_north': np.zeros(owner.size),
                   'cov_north_north': var})
     truth = dict(k=k, color=color, translation=trans, bands=exp_band, tan_z=tan_z,
-                 zenith=zenith, pm=pm)
+                 zenith=zenith, pm=pm, ccds=exp_ccd)
     return objects, meas, truth
 
 
@@ -400,3 +410,34 @@ def test_gaia_residual_script_separates_ccd_colour_terms():
     for name, value, error in zip(fit['ccds'], fit['const'], fit['const_error']):
         assert np.all(np.abs(value - const[name]) < 4 * error + 1e-9), name
     assert 0.6 < fit['chi2_dof_raw'] < 1.5
+
+
+def test_fit_dcr_fits_and_fixes_per_ccd_colour_terms():
+    rng = np.random.default_rng(8)
+    terms = {'N1': (12.0, 0.0), 'N9': (-11.0, 4.0), 'S1': (15.0, 1.5), 'N2': (0.5, -2.5)}
+    objects, meas, truth = simulate(rng, nstar=500, nexp=48, ccd_terms=terms)
+    color, bands, ccds = truth['color'], truth['bands'], truth['ccds']
+    # Ignoring the CCD terms biases the fit and leaves excess chi-square.
+    plain = dcr.fit_dcr(objects, meas, color, bands=bands, c0=0.6)
+    assert plain['rchisq'] > 1.3
+    fit = dcr.fit_dcr(objects, meas, color, bands=bands, ccds=ccds, c0=0.6)
+    assert fit['rchisq'] == pytest.approx(1.0, abs=0.06)
+    for b, k1, err in zip(fit['bands'], fit['k1'], fit['k1_err']):
+        assert abs(k1 - truth['k'][b]) < 4 * err, b
+    assert len(fit['ccd_groups']) == len(set(zip(bands, ccds)))
+    # Terms are relative: compare with the truth minus its mean over the groups.
+    true = np.array([terms[c] for _, c in fit['ccd_groups']])
+    true -= true.mean(axis=0)
+    assert np.all(np.abs(fit['ccd_terms'] - true) < 4 * fit['ccd_terms_err'] + 1e-6)
+    assert np.all(fit['ccd_terms_err'] < 1.5)
+    # Known terms can be fixed instead of fitted.
+    fixed = {(b, c): terms[c] for b, c in set(zip(bands, ccds))}
+    held = dcr.fit_dcr(objects, meas, color, bands=bands, ccds=ccds, c0=0.6,
+                       fixed_ccd_terms=fixed)
+    assert held['ccd_groups'] == [] and held['ccd_terms'].shape == (0, 2)
+    assert held['rchisq'] == pytest.approx(1.0, abs=0.06)
+    for b, k1, err in zip(held['bands'], held['k1'], held['k1_err']):
+        assert abs(k1 - truth['k'][b]) < 4 * err, b
+        assert err <= fit['k1_err'][held['bands'].index(b)] * 1.01
+    with pytest.raises(ValueError):
+        dcr.fit_dcr(objects, meas, color, bands=bands, fixed_ccd_terms=fixed)

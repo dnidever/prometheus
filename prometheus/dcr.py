@@ -80,7 +80,8 @@ def _covariances(meastab, floor_mas):
 
 def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, select=None,
             fit_translation=True, quadratic=False, c0=None, floor_mas=0.0, clip=5.0,
-            min_visits=4, fitpm=True, site=CTIO, hour_angle=None, chunk=2000):
+            min_visits=4, fitpm=True, site=CTIO, hour_angle=None, chunk=2000,
+            ccds=None, fixed_ccd_terms=None):
     """Fit global DCR coefficients from forced() per-visit centroids.
 
     Parameters
@@ -119,12 +120,30 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
        Passed to refraction_geometry; hour_angle (deg) per measurement row.
     chunk : int
        Sources per block in the Schur-complement sum (bounds memory).
+    ccds : sequence, optional
+       CCD label per exposure (indexed by 'imindex'). If given, also fit a
+       constant colour slope (east, north; mas per unit colour) for each
+       (band, CCD): colour terms fixed to the focal plane, such as lateral
+       colour in the optics, which do not scale with tan z. Adding the same
+       vector to every group is degenerate with shifting each star by that
+       vector times its colour, so the fitted terms are relative: their
+       unweighted mean over groups is zero. Each group needs a range of
+       tan z and parallactic angle to be told apart from k1.
+    fixed_ccd_terms : dict, optional
+       {(band, ccd): (east, north)} colour slopes (mas per unit colour)
+       measured elsewhere, e.g. against Gaia with
+       validation/dcr_gaia_residuals.py. They are removed from the offsets
+       (as term * (color - c0)) before fitting, and those groups are not
+       fitted; needs ccds. Groups not in the dict are fitted if ccds is
+       given.
 
     Returns
     -------
     dict with
        'bands', 'k1', 'k1_err', 'k2', 'k2_err' (per band; k2 zero unless
-       quadratic), 'c0', 'translation' and 'translation_err' (per exposure,
+       quadratic), 'c0', 'ccd_groups' (fitted (band, ccd) pairs), 'ccd_terms'
+       and 'ccd_terms_err' ((ngroup, 2) mas per unit colour; empty without
+       ccds), 'ccd_fixed' (the fixed groups used), 'translation' and 'translation_err' (per exposure,
        (east, north) mas; None without fit_translation), 'rchisq', 'ndof',
        'nstars', 'nvisits', 'nclip', 'cov' (parameter covariance, scaled by
        rchisq when that exceeds 1), 'rows' (measurement rows used), and per
@@ -146,6 +165,25 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
         raise ValueError('bands must give a band for every exposure')
     band_names = sorted(set(bands[j] for j in np.unique(meas['imindex'])))
     band_of_exp = np.array([band_names.index(b) if b in band_names else -1 for b in bands])
+    fixed_ccd_terms = {} if fixed_ccd_terms is None else {
+        (str(b), str(c)): np.asarray(v, dtype=float) for (b, c), v in fixed_ccd_terms.items()}
+    if fixed_ccd_terms and ccds is None:
+        raise ValueError('fixed_ccd_terms needs ccds')
+    if ccds is not None:
+        ccds = [str(c) for c in ccds]
+        if len(ccds) < nexp:
+            raise ValueError('ccds must give a CCD for every exposure')
+        present = sorted(set((bands[j], ccds[j]) for j in np.unique(meas['imindex'])))
+        ccd_groups = [g for g in present if g not in fixed_ccd_terms]
+        group_of_exp = np.array([ccd_groups.index((bands[j], ccds[j]))
+                                 if (bands[j], ccds[j]) in ccd_groups else -1
+                                 for j in range(nexp)])
+        fixed_of_exp = np.array([fixed_ccd_terms.get((bands[j], ccds[j]), np.zeros(2))
+                                 for j in range(nexp)])
+    else:
+        ccd_groups = []
+        group_of_exp = np.full(nexp, -1)
+        fixed_of_exp = np.zeros((nexp, 2))
     if refepoch_jd is None:
         refepoch_jd = objects.meta.get('refepoch_jd')
         if refepoch_jd is None:
@@ -179,13 +217,21 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
     dcolor_all = color[owner[rows]] - c0
     exp_all = np.asarray(meas['imindex'][rows])
     band_all = band_of_exp[exp_all]
+    group_all = group_of_exp[exp_all]
+    # Remove the fixed CCD colour terms up front.
+    offsets_all = offsets_all - fixed_of_exp[exp_all] * dcolor_all[:, None]
 
     nb = len(band_names)
     ntrack = 4 if fitpm else 2
     kcols = np.arange(nb)
     k2cols = nb + np.arange(nb) if quadratic else None
-    tstart = nb * (2 if quadratic else 1)
+    gstart = nb * (2 if quadratic else 1)
+    ngroup = len(ccd_groups)
+    # Model columns: k1, [k2], CCD terms (2 per group), then translations.
+    tstart = gstart + 2 * ngroup
     nparam = tstart + (2 * nexp if fit_translation else 0)
+    model = dict(kcols=kcols, k2cols=k2cols, gstart=gstart, tstart=tstart,
+                 fit_translation=fit_translation)
 
     active = np.ones(rows.size, dtype=bool)
     nclip = 0
@@ -193,8 +239,7 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
         result = _solve(offsets_all[active], years_all[active], cov[rows[active]],
                         owner[rows[active]], dcolor_all[active], tan_z_all[active],
                         zenith_all[active], band_all[active], exp_all[active],
-                        kcols, k2cols, tstart, nparam, fit_translation, ntrack,
-                        min_visits, chunk)
+                        group_all[active], model, nparam, ntrack, min_visits, chunk)
         if result is None:
             raise ValueError('Too few usable visits to fit DCR')
         if clip is None or _round == 5:
@@ -203,8 +248,8 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
         # Distances for every candidate visit of the stars that were fitted.
         cand = np.isin(owner[rows], star_index)
         resid = _residuals(offsets_all, years_all, owner[rows], dcolor_all, tan_z_all,
-                           zenith_all, band_all, exp_all, theta, tracks, star_index,
-                           kcols, k2cols, tstart, fit_translation, ntrack)
+                           zenith_all, band_all, exp_all, group_all, theta, tracks,
+                           star_index, model, ntrack)
         d2 = np.full(rows.size, np.inf)
         w = np.linalg.inv(cov[rows[cand]])
         d2[cand] = np.einsum('ni,nij,nj->n', resid[cand], w, resid[cand])
@@ -227,8 +272,7 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
     theta_no_dcr[:tstart] = 0.0
     resid = _residuals(offsets_all[sel], years_all[sel], owner[rows][sel], dcolor_all[sel],
                        tan_z_all[sel], zenith_all[sel], band_all[sel], exp_all[sel],
-                       theta_no_dcr, tracks, star_index, kcols, k2cols, tstart,
-                       fit_translation, ntrack)
+                       group_all[sel], theta_no_dcr, tracks, star_index, model, ntrack)
     zen = zenith_all[sel]
     across = np.column_stack((zen[:, 1], -zen[:, 0]))
     out = dict(
@@ -237,6 +281,10 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
         k2=theta[k2cols] if quadratic else np.zeros(nb),
         k2_err=err[k2cols] if quadratic else np.zeros(nb),
         translation=None, translation_err=None,
+        ccd_groups=ccd_groups,
+        ccd_terms=theta[gstart:tstart].reshape(ngroup, 2),
+        ccd_terms_err=err[gstart:tstart].reshape(ngroup, 2),
+        ccd_fixed=sorted(fixed_ccd_terms),
         rchisq=rchisq, ndof=int(ndof), rank=int(rank), cov=param_cov,
         nstars=int(star_index.size), nvisits=int(sel.size), nclip=nclip,
         rows=rows[sel], dcolor=dcolor_all[sel], tan_z=tan_z_all[sel], zenith=zen,
@@ -250,9 +298,13 @@ def fit_dcr(objects, measurements, color, *, bands=None, refepoch_jd=None, selec
     return out
 
 
-def _global_design(dcolor, tan_z, zenith, band, exposure, kcols, k2cols, tstart,
-                   fit_translation):
-    """Per-visit (2 x m) design for the global parameters and its column indices."""
+def _global_design(dcolor, tan_z, zenith, band, exposure, group, model):
+    """Per-visit (2 x m) design for the global parameters and its column indices.
+
+    Visits whose CCD group is -1 (no group, or a fixed one) get zero CCD
+    columns pointed at column 0, which contributes nothing.
+    """
+    kcols, k2cols, tstart = model['kcols'], model['k2cols'], model['tstart']
     n = dcolor.size
     blocks, cols = [], []
     blocks.append((dcolor * tan_z)[:, None] * zenith)
@@ -260,7 +312,15 @@ def _global_design(dcolor, tan_z, zenith, band, exposure, kcols, k2cols, tstart,
     if k2cols is not None:
         blocks.append((dcolor**2 * tan_z)[:, None] * zenith)
         cols.append(k2cols[band])
-    if fit_translation:
+    if tstart > model['gstart']:
+        grouped = group >= 0
+        gcol = model['gstart'] + 2 * np.where(grouped, group, 0)
+        on = np.where(grouped, dcolor, 0.0)
+        blocks.append(np.column_stack((on, np.zeros(n))))
+        cols.append(gcol)
+        blocks.append(np.column_stack((np.zeros(n), on)))
+        cols.append(gcol + 1)
+    if model['fit_translation']:
         blocks.append(np.tile([1.0, 0.0], (n, 1)))
         cols.append(tstart + 2 * exposure)
         blocks.append(np.tile([0.0, 1.0], (n, 1)))
@@ -278,8 +338,8 @@ def _track_design(years, ntrack):
     return design
 
 
-def _solve(offsets, years, cov, owner, dcolor, tan_z, zenith, band, exposure, kcols, k2cols,
-           tstart, nparam, fit_translation, ntrack, min_visits, chunk):
+def _solve(offsets, years, cov, owner, dcolor, tan_z, zenith, band, exposure, group, model,
+           nparam, ntrack, min_visits, chunk):
     counts = np.bincount(owner)
     keep = counts[owner] >= min_visits
     if ntrack == 4:
@@ -294,15 +354,15 @@ def _solve(offsets, years, cov, owner, dcolor, tan_z, zenith, band, exposure, kc
     if not np.any(keep):
         return None
     offsets, years, cov, owner = offsets[keep], years[keep], cov[keep], owner[keep]
-    dcolor, tan_z, zenith, band, exposure = (dcolor[keep], tan_z[keep], zenith[keep],
-                                             band[keep], exposure[keep])
+    dcolor, tan_z, zenith, band, exposure, group = (
+        dcolor[keep], tan_z[keep], zenith[keep], band[keep], exposure[keep], group[keep])
     visit_keep = np.flatnonzero(keep)
     star_index, local = np.unique(owner, return_inverse=True)
     ns = star_index.size
     weight = np.linalg.inv(cov)
     track = _track_design(years, ntrack)                      # (n, 2, 4)
-    design, cols = _global_design(dcolor, tan_z, zenith, band, exposure, kcols, k2cols,
-                                  tstart, fit_translation)    # (n, 2, m), (n, m)
+    design, cols = _global_design(dcolor, tan_z, zenith, band, exposure, group,
+                                  model)                      # (n, 2, m), (n, m)
     tw = np.einsum('nka,nkl->nal', track, weight)            # B^T W
     gw = np.einsum('nka,nkl->nal', design, weight)           # G^T W
 
@@ -352,16 +412,15 @@ def _solve(offsets, years, cov, owner, dcolor, tan_z, zenith, band, exposure, kc
     return theta, tracks, star_index, visit_keep, normal_inv, chi2, ndof, rank
 
 
-def _residuals(offsets, years, owner, dcolor, tan_z, zenith, band, exposure, theta, tracks,
-               star_index, kcols, k2cols, tstart, fit_translation, ntrack):
+def _residuals(offsets, years, owner, dcolor, tan_z, zenith, band, exposure, group, theta,
+               tracks, star_index, model, ntrack):
     """Offsets minus fitted track and global model; NaN for sources not fitted."""
     pos = np.searchsorted(star_index, owner)
     pos = np.clip(pos, 0, max(star_index.size - 1, 0))
     known = star_index.size > 0
     fitted = known & (star_index[pos] == owner) if known else np.zeros(owner.size, bool)
     track = _track_design(years, ntrack)
-    design, cols = _global_design(dcolor, tan_z, zenith, band, exposure, kcols, k2cols,
-                                  tstart, fit_translation)
+    design, cols = _global_design(dcolor, tan_z, zenith, band, exposure, group, model)
     resid = offsets - np.einsum('nka,na->nk', track, tracks[pos]) \
         - np.einsum('nkm,nm->nk', design, theta[cols])
     resid[~fitted] = np.nan
