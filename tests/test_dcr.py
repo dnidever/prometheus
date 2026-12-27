@@ -274,3 +274,129 @@ def test_forced_visit_centroids_carry_dcr_end_to_end(tmp_path):
     assert abs(fit['k1'][0] - 50.0) < 4 * fit['k1_err'][0]
     assert fit['k1_err'][0] < 5.0
     assert 0.5 < fit['rchisq'] < 2.0
+
+
+def test_colour_slopes_recovers_slope_with_nuisance_terms():
+    rng = np.random.default_rng(5)
+    n = 800
+    color = rng.uniform(0.0, 2.5, n)
+    mag = 17 + 1.2 * color + rng.normal(0, 0.8, n)        # colour-magnitude correlation
+    x, y = rng.uniform(0, 2000, (2, n))
+    truth = np.array([-12.0, 7.0])
+    err = rng.uniform(5, 20, n)
+    east = 3 + 0.004 * x + truth[0] * (color - 1) + 2.0 * (mag - 18) + err * rng.normal(size=n)
+    north = -5 - 0.002 * y + truth[1] * (color - 1) - 1.0 * (mag - 18) + err * rng.normal(size=n)
+    east[:10] += 500                                       # outliers
+    fit = dcr.colour_slopes(east, north, err, color, mag=mag, x=x, y=y)
+    assert fit['nclip'] >= 10
+    pull = (fit['slope'] - truth) / np.sqrt(np.diag(fit['slope_cov']))
+    assert np.all(np.abs(pull) < 4)
+    assert 0.7 < fit['rchisq'] < 1.4
+    quad = dcr.colour_slopes(east, north, err, color, mag=mag, x=x, y=y, quadratic=True)
+    assert np.all(np.abs(quad['slope2']) < 4 * np.sqrt(np.diag(quad['slope2_cov'])))
+
+
+def test_gaia_residual_script_recovers_injected_dcr(tmp_path):
+    # End to end through validation/dcr_gaia_residuals.py on synthetic cutouts:
+    # catalog positions = Gaia at epoch + k1 (BP-RP - 1) tan z u + shift + noise.
+    import importlib.util, json, pathlib
+    from astropy.io import fits
+    from astropy.table import Table
+    from astropy.time import Time
+    from astropy.wcs import WCS
+    path = pathlib.Path(__file__).parents[1] / 'validation' / 'dcr_gaia_residuals.py'
+    spec = importlib.util.spec_from_file_location('dcr_gaia_residuals', path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    rng = np.random.default_rng(11)
+    center = SkyCoord(*LMC, unit='deg')
+    nstar = 400
+    east = rng.uniform(-200, 200, nstar) * u.arcsec
+    north = rng.uniform(-200, 200, nstar) * u.arcsec
+    pos = center.spherical_offsets_by(east, north)
+    bprp = rng.uniform(0.2, 2.2, nstar)
+    gmag = 16 + 1.5 * bprp + rng.uniform(0, 1.5, nstar)
+    gaia = Table({'source_id': np.arange(nstar) * 128, 'ra': pos.ra.deg, 'dec': pos.dec.deg,
+                  'ra_error': np.full(nstar, 0.1), 'dec_error': np.full(nstar, 0.1),
+                  'pmra': rng.normal(1.8, 0.3, nstar), 'pmdec': rng.normal(0.3, 0.3, nstar),
+                  'pmra_error': np.full(nstar, 0.1), 'pmdec_error': np.full(nstar, 0.1),
+                  'phot_g_mean_mag': gmag, 'phot_bp_mean_mag': gmag + 0.3 * bprp,
+                  'phot_rp_mean_mag': gmag - 0.7 * bprp, 'ruwe': np.ones(nstar),
+                  'ipd_frac_multi_peak': np.zeros(nstar)})
+    gfile = tmp_path / 'gaia.fits'
+    gaia.write(gfile)
+    k1 = {'g': -40.0, 'r': -10.0}
+    cutdir = tmp_path / 'cut'
+    cutdir.mkdir()
+    for j in range(16):
+        band = 'g' if j % 2 == 0 else 'r'
+        night = 2457000.5 + 120 * j
+        jd = _jd_at_hour_angle(night, rng.uniform(-60, 60), LMC[0])
+        tan_z, zen = dcr.refraction_geometry(jd, pos.ra.deg, pos.dec.deg)
+        jyear = Time(jd, format='jd').jyear
+        full = {name: np.asarray(gaia[name], float) for name in
+                ('ra', 'dec', 'pmra', 'pmdec', 'ra_error', 'dec_error', 'pmra_error', 'pmdec_error')}
+        gra, gdec, _ = script.gaia_at(full, jyear)
+        shift = dcr.dcr_shift(bprp, tan_z, zen, k1[band], c0=1.0) + rng.normal(0, 20, 2)
+        noise = rng.normal(0, 8, (nstar, 2))
+        moved = SkyCoord(gra, gdec, unit='deg').spherical_offsets_by(
+            (shift[:, 0] + noise[:, 0]) * u.mas, (shift[:, 1] + noise[:, 1]) * u.mas)
+        wcs = WCS(naxis=2)
+        wcs.wcs.ctype = ['RA---TAN', 'DEC--TAN']
+        wcs.wcs.crval = [center.ra.deg, center.dec.deg]
+        wcs.wcs.crpix = [800, 800]
+        wcs.wcs.cd = 0.263 / 3600 * np.array([[-1.0, 0.0], [0.0, 1.0]])
+        x, y = wcs.world_to_pixel(moved)
+        header = wcs.to_header()
+        header['MJD-OBS'] = jd - 2400000.5
+        header['EXPTIME'] = 0.0
+        header['FILTER'] = band
+        header['AIRMASS'] = float(np.sqrt(1 + np.median(tan_z)**2))
+        name = cutdir / f'c4d_{j:06d}_000000_ooi_{band}_v1_N4.fits'
+        fits.PrimaryHDU(np.zeros((4, 4)), header).writeto(name)
+        cat = Table({'ra': moved.ra.deg, 'dec': moved.dec.deg, 'x': x, 'y': y,
+                     'x_error': np.full(nstar, 8 / 263.), 'y_error': np.full(nstar, 8 / 263.),
+                     'psfmag_error': np.full(nstar, 0.02)})
+        fits.HDUList([fits.PrimaryHDU(), fits.BinTableHDU(cat)]).writeto(
+            str(name).replace('.fits', '_prometheus.fits'))
+    out = tmp_path / 'slopes.fits'
+    script.main(['measure', '--cutouts', str(cutdir), '--gaia', str(gfile), '--out', str(out)])
+    script.main(['summary', str(out), '--outdir', str(tmp_path / 'summary')])
+    result = json.loads((tmp_path / 'summary' / 'dcr_summary.json').read_text())
+    assert result['nexposures'] == 16
+    assert abs(result['tan_z_minus_header']['median']) < 0.01
+    for band in ('g', 'r'):
+        fit = result['bands'][band]['k1']
+        assert abs(fit['value'] - k1[band]) < 4 * fit['error'] + 0.5, band
+        assert abs(fit['perpendicular']['slope']) < 4 * fit['perpendicular']['slope_error'] + 0.5
+        assert abs(fit['with_intercept']['intercept']) < 4 * fit['with_intercept']['intercept_error'] + 0.5
+        assert abs(result['bands'][band]['k2']['value']) < 4 * result['bands'][band]['k2']['error'] + 0.5
+    assert abs(result['bands']['g']['direction']['median_angle_diff']) < 5
+    assert (tmp_path / 'summary' / 'dcr_gaia_residuals.png').exists()
+
+
+def test_gaia_residual_script_separates_ccd_colour_terms():
+    import importlib.util, pathlib
+    from astropy.table import Table
+    path = pathlib.Path(__file__).parents[1] / 'validation' / 'dcr_gaia_residuals.py'
+    spec = importlib.util.spec_from_file_location('dcr_gaia_residuals', path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    rng = np.random.default_rng(3)
+    n, k1 = 300, -9.0
+    ccds = np.array(['N1', 'N4', 'S1', 'S9'])
+    const = {'N1': (-12.0, 0.0), 'N4': (2.0, 3.0), 'S1': (-15.0, 2.0), 'S9': (8.0, 6.0)}
+    which = ccds[rng.integers(0, 4, n)]
+    q = rng.uniform(-np.pi / 2, np.pi / 2, n)
+    tz = rng.uniform(0.8, 1.6, n)
+    err = rng.uniform(1, 4, n)
+    c = np.array([const[w] for w in which])
+    t = Table({'file': [f'c4d_x_y_ooi_r_v1_{w}.fits' for w in which], 'tan_z': tz,
+               'u_east': np.sin(q), 'u_north': np.cos(q), 's_err': err,
+               's_east': k1 * tz * np.sin(q) + c[:, 0] + err * rng.normal(size=n),
+               's_north': k1 * tz * np.cos(q) + c[:, 1] + err * rng.normal(size=n)})
+    fit = script.fit_with_ccd_terms(t)
+    assert abs(fit['k'] - k1) < 4 * fit['k_error']
+    for name, value, error in zip(fit['ccds'], fit['const'], fit['const_error']):
+        assert np.all(np.abs(value - const[name]) < 4 * error + 1e-9), name
+    assert 0.6 < fit['chi2_dof_raw'] < 1.5

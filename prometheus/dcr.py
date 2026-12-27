@@ -366,3 +366,75 @@ def _residuals(offsets, years, owner, dcolor, tan_z, zenith, band, exposure, the
         - np.einsum('nkm,nm->nk', design, theta[cols])
     resid[~fitted] = np.nan
     return resid
+
+
+def colour_slopes(east, north, error, color, mag=None, x=None, y=None, *,
+                  quadratic=False, clip=4.0, maxiter=5):
+    """Colour slope of astrometric residuals in one exposure (or chip).
+
+    east, north are residuals (mas) of measured minus reference positions,
+    error their per-axis uncertainty (mas). Each axis is fit by weighted
+    least squares as
+
+        r = a + b x + c y + s (color - <color>) [+ s2 (color - <color>)^2]
+            [+ m (mag - <mag>)]
+
+    so a constant shift, a linear field term (x, y, if given) and a
+    magnitude term (if mag is given) are absorbed, leaving the colour slope
+    s = (s_east, s_north) in mas per mag. DCR predicts s = k1 tan z u. Stars
+    more than clip sigma (2-D, after rescaling by the fit's reduced
+    chi-square) from the fit are rejected and the fit repeated.
+
+    Returns a dict: slope (2,), slope_cov (2, 2), slope2 (2,) and
+    slope2_cov (NaN unless quadratic), rchisq, nstar, nclip, mean_color.
+    Errors are scaled up by sqrt(rchisq) when it exceeds one.
+    """
+    east, north = np.asarray(east, float), np.asarray(north, float)
+    error = np.broadcast_to(np.asarray(error, float), east.shape)
+    color = np.asarray(color, float)
+    good = (np.isfinite(east) & np.isfinite(north) & np.isfinite(error) & (error > 0)
+            & np.isfinite(color))
+    extra = [np.asarray(v, float) for v in (x, y, mag) if v is not None]
+    for v in extra:
+        good &= np.isfinite(v)
+    result = dict(slope=np.full(2, np.nan), slope_cov=np.full((2, 2), np.nan),
+                  slope2=np.full(2, np.nan), slope2_cov=np.full((2, 2), np.nan),
+                  rchisq=np.nan, nstar=0, nclip=0, mean_color=np.nan)
+    keep = good.copy()
+    for _ in range(maxiter):
+        n = np.count_nonzero(keep)
+        dc = color - np.mean(color[keep]) if n else color
+        columns = [np.ones_like(color), dc]
+        if quadratic:
+            columns.append(dc**2)
+        for v in extra:
+            columns.append((v - np.mean(v[keep])) if n else v)
+        design = np.column_stack(columns)
+        npar = design.shape[1]
+        if n <= npar + 2:
+            return result
+        w = 1.0 / error[keep]
+        a = design[keep] * w[:, None]
+        try:
+            normal_inv = np.linalg.inv(a.T @ a)
+        except np.linalg.LinAlgError:
+            return result
+        coef = [normal_inv @ (a.T @ (r[keep] * w)) for r in (east, north)]
+        model = [design @ c for c in coef]
+        chi = np.hypot(east - model[0], north - model[1]) / error
+        rchisq = np.sum(chi[keep]**2) / (2 * (n - npar))
+        scale = max(rchisq, 1.0)
+        fitted = keep
+        new = good & (chi < clip * np.sqrt(scale))
+        if np.array_equal(new, keep):
+            break
+        keep = new
+    var = normal_inv * scale
+    result.update(slope=np.array([coef[0][1], coef[1][1]]),
+                  slope_cov=np.diag([var[1, 1], var[1, 1]]),
+                  rchisq=rchisq, nstar=n, nclip=int(np.count_nonzero(good) - n),
+                  mean_color=float(np.mean(color[fitted])))
+    if quadratic:
+        result.update(slope2=np.array([coef[0][2], coef[1][2]]),
+                      slope2_cov=np.diag([var[2, 2], var[2, 2]]))
+    return result

@@ -9,7 +9,11 @@ Status (2026-12-26, branch `review-v2.2.6`):
   - outliers clipped;
   - end to end through `forced()` on simulated images with injected DCR (k = 50 mas/mag recovered as 50.1 ± 0.2, three seeds);
   - fitting residuals from tracks fitted without DCR biases k low, as expected (§4).
-- **Not done:** applying the correction inside `forced()` (§5 hooks 2–3), and any run on real data.
+- **Tested on real data without the forced fit** (`validation/dcr_gaia_residuals.py`; results in `validation/dcr_gaia_out/REPORT.md`): 1,773 LMC DECam cutouts measured against Gaia DR3.
+  - The colour slope follows the parallactic angle and scales with tan z through the origin.
+  - k1 = −44.0 ± 0.5 (g), −9.1 ± 0.2 (r), −2.7 ± 0.2 (i), in mas per mag BP−RP per unit tan z.
+  - Also found: constant per-CCD colour terms fixed to the focal plane (g median 10 mas/mag), which the model needs; and k2 = −2.1 ± 0.6 in g.
+- **Not done:** applying the correction inside `forced()` (§5 hooks 2–3); adding per-CCD colour terms to `fit_dcr`; checking `fit_dcr` on real forced outputs.
 
 ## 1. Why it matters
 
