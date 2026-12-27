@@ -149,7 +149,7 @@ Original note:
 - `span` is the largest |t − refepoch| over all exposures, not over each source's own epochs. This is conservative, so it is fine.
 - Not a bug, but it matters for the paper text: frozen sources are not re-centred when their neighbours change later. The final pass refits only fluxes. The paper's description at line 376 is accurate.
 
-### 13b. Per-exposure step acceptance; sources wander from their detections. High; options added.
+### 13b. Per-exposure step acceptance; sources wander from their detections. Medium; options added, limit cycles open.
 - **LMC test (2026-12-26):** about 10% of sources end ≥0.5″ from their master positions and 1% end 1.5–2″ away. 557 near-non-detections never move (every visit has dra=ddec=0) and carry PM errors above 50 mas/yr.
 - **Cause, first part:** each exposure line-searches and clamps its own centroid step to 0.5 px before the steps are combined. For low-S/N visits the line search often returns 0, and which visits accept can flip from sweep to sweep. That is a plausible cause of the limit cycles.
 - **Cause, second part:** nothing ties a source to its master position.
@@ -168,7 +168,7 @@ Original note:
 
 - **Caveat, bright stars:** with PSF mismatch and an undetectable companion, source step control follows the falling χ² to a minimum where the companion takes up mismatch light and the bright star shifts by about 10 mas. Visit step control avoided that only because the companion wandered off.
 - **Prior and hold:** the 30 mas prior barely helps there, because the companions' formal errors are small. `min_astrometric_snr=5` halves the companion drift (149 → 85 mas). Many of these companions reach S/N 5–30 by soaking up mismatch light.
-- **Verdict:** source step control fixes convergence and isolated-source drift. Faint companions of bright stars still need a better PSF, or a test for unresolved companions.
+- **Verdict on mocks (before the fix below):** source step control fixed convergence and isolated-source drift. Faint companions of bright stars still need a better PSF, or a test for unresolved companions. The LMC rerun below shows that much of this gain came from the acceptance bug.
 - **LMC test (2026-12-26, B = source):** unconverged sources fell from 13.6% to 0.2%, but faint proper motions stayed near their starting 0.0 (median cenpmra r 21–22: 1.96 visit vs 0.01 source; Gaia G 20–21 dPMra −0.17 vs −1.24).
 - **Cause (fixed):** acceptance compared a source's χ² total with the total from an earlier sweep. Two things change between sweeps besides the source's own step:
   - its fitting box, which follows the trial position, swaps whole pixel rows in and out (χ² jumps of about 20–50 for a box of about 320 pixels);
@@ -180,6 +180,13 @@ Original note:
   - Median sweeps went from 16–21 to 6–10.
   - Tests: `test_raw_kernel_pairs_trial_and_reference_chisq_on_one_box` and `test_forced_source_steps_recover_low_snr_proper_motion`, which fails under the old rule.
   - The stress table above predates this fix and was not rerun.
+- **LMC rerun on 08d3a58 (2026-12-26).** Same 40 r cutouts; floor 20, clip 5, relative_tolerance 0.1. Runs: A2 visit, B2 source, C2 source + min_astrometric_snr 5, D2 C2 + prior 280 mas.
+  - Faint PM medians now match visit mode in every magnitude bin; the shrinkage is gone.
+  - Unconverged: 13.6 / 12.9 / 12.8 / 12.9%. Among unconverged sources, conv_fail is the same in every run: position only 0.07, flux only 0.16, both 0.77. `steps_rejected` is about 0 throughout.
+  - Gaia hold-out results agree across all four runs to 0.02 mas/yr in every G bin. Pull MAD is 0.65–0.91 at G < 20 and 1.15–1.18 at G 20–21.
+  - Bright stars (r < 19) are unchanged between B2 and A2: p90 difference 0.0 mas.
+  - The offset from the master position overstates wandering. The master positions themselves sit 76 / 318 / 478 mas (median / p90 / p99) from Gaia, and the fitted positions sit closer: 39 / 156 / about 925 mas. Genuine wanderers, more than 300 mas from Gaia, make up about 3.3% in every run.
+- **Verdict:** source step control is safe but changes little on real data. The 13% limit cycles remain open; most fail the position and flux tests together. That points to coupling between neighbours, not to the per-source step rule. The production run uses the D2 settings.
 
 ### 14. `update_object` Cholesky raises on degenerate covariances. Critical, fixed.
 - Code: `forced.py:631`, `:698`.
