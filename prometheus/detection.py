@@ -90,6 +90,124 @@ def nativedetect(image, nsigma=1.5, fwhm=3.0, minarea=3, kernel=None,
     return (objects, labels) if segmentation_map else objects
 
 
+def peakdetect(image, nsigma=4.0, fwhm=3.0, kernel=None, maskthresh=0.0,
+               background=None, min_separation=1):
+    """Detect point sources as local maxima of a matched-filter S/N map.
+
+    Each pixel is weighted by its inverse variance and the image is
+    cross-correlated with the kernel (by default a Gaussian with the given
+    FWHM; pass the PSF stamp once it is known). The S/N of the
+    kernel-weighted flux at each pixel is
+
+        snr = sum(K d / s^2) / sqrt(sum(K^2 / s^2)),
+
+    which has unit variance for independent pixel errors. Peaks are local
+    maxima of this map above nsigma within (2*min_separation+1)^2 pixel
+    boxes, so blended stars are kept apart as long as their maxima are
+    distinct. This suits crowded fields, where connected-component
+    detection merges neighbours. Positions are refined with a parabola
+    through the 3x3 S/N values. Masked and invalid pixels carry no weight.
+
+    Returns a table with the columns of nativedetect(). a, b and fwhm come
+    from the curvature of the log intensity at the peak pixel; where that
+    is undefined (noise, flat tops) they take the kernel width and flag
+    bit 16 is set. flux is the kernel-weighted flux estimate.
+    """
+    from scipy.ndimage import maximum_filter
+    from scipy.signal import fftconvolve
+    if background is None:
+        background = image.sky if image._skyfunc is nativesky else nativesky(image)
+    data = np.asarray(image.data, dtype=float) - np.asarray(background, dtype=float)
+    error = np.asarray(image.error, dtype=float)
+    good = np.isfinite(data) & np.isfinite(error) & (error > 0)
+    if image.mask is not None:
+        good &= ~(np.asarray(image.mask) > maskthresh)
+    weight = np.zeros(data.shape)
+    weight[good] = 1.0 / error[good]**2
+    data = np.where(good, data, 0.0)
+    if kernel is None:
+        if fwhm is None or not np.isfinite(fwhm) or fwhm <= 0:
+            raise ValueError("Peak detection needs a positive FWHM or a kernel")
+        radius = max(int(np.ceil(1.5 * fwhm)), 1)
+        index = np.arange(-radius, radius + 1, dtype=float)
+        kernel = np.exp(-0.5 * (index / (fwhm / 2.35482))**2)
+    kernel = np.asarray(kernel, dtype=float)
+    if kernel.ndim == 1:
+        kernel = np.outer(kernel, kernel)
+    if (kernel.ndim != 2 or kernel.shape[0] % 2 == 0 or kernel.shape[1] % 2 == 0
+            or not np.all(np.isfinite(kernel)) or np.any(kernel < 0) or not np.any(kernel > 0)):
+        raise ValueError("The detection kernel must be odd-sized, finite, nonnegative and nonzero")
+    kernel = kernel / kernel.max()
+    flipped = kernel[::-1, ::-1]
+    numerator = fftconvolve(data * weight, flipped, mode='same')
+    information = fftconvolve(weight, flipped**2, mode='same')
+    usable = information > 1e-8 * np.max(information)
+    snr = np.full(data.shape, -np.inf)
+    snr[usable] = numerator[usable] / np.sqrt(information[usable])
+    size = 2 * int(min_separation) + 1
+    local = maximum_filter(np.where(np.isfinite(snr), snr, -np.inf), size=size, mode='constant', cval=-np.inf)
+    peak = (snr == local) & (snr > nsigma) & good
+    ny, nx = data.shape
+    peak[0, :] = peak[-1, :] = False
+    peak[:, 0] = peak[:, -1] = False
+    yy, xx = np.nonzero(peak)
+    def offset(minus, centre, plus):
+        curvature = minus - 2 * centre + plus
+        with np.errstate(divide='ignore', invalid='ignore'):
+            shift = np.where(curvature < 0, 0.5 * (minus - plus) / curvature, 0.0)
+        return np.clip(np.nan_to_num(shift), -0.5, 0.5)
+    dx = offset(snr[yy, xx - 1], snr[yy, xx], snr[yy, xx + 1])
+    dy = offset(snr[yy - 1, xx], snr[yy, xx], snr[yy + 1, xx])
+    ky, kx = np.mgrid[-(kernel.shape[0] // 2):kernel.shape[0] // 2 + 1,
+                      -(kernel.shape[1] // 2):kernel.shape[1] // 2 + 1]
+    total = kernel.sum()
+    sx = np.sqrt(np.sum(kernel * kx**2) / total)
+    sy = np.sqrt(np.sum(kernel * ky**2) / total)
+    n = len(xx)
+    flux = numerator[yy, xx] / information[yy, xx] * np.sum(kernel)
+    objects = Table()
+    objects['x'] = xx + dx
+    objects['y'] = yy + dy
+    # Per-source width from the curvature of the log intensity at the peak
+    # pixel (exact for a Gaussian core and insensitive to neighbours a few
+    # pixels away); fall back to the kernel width where it is undefined.
+    with np.errstate(divide='ignore', invalid='ignore'):
+        logc = np.log(data[yy, xx])
+        cx2 = np.log(data[yy, xx - 1]) - 2 * logc + np.log(data[yy, xx + 1])
+        cy2 = np.log(data[yy - 1, xx]) - 2 * logc + np.log(data[yy + 1, xx])
+        wx = np.sqrt(-1.0 / cx2)
+        wy = np.sqrt(-1.0 / cy2)
+    measured = np.isfinite(wx) & np.isfinite(wy) & (wx > 0.3) & (wy > 0.3) & (wx < 10 * sx) & (wy < 10 * sy)
+    wx = np.where(measured, wx, sx)
+    wy = np.where(measured, wy, sy)
+    objects['a'] = np.maximum(wx, wy)
+    objects['b'] = np.minimum(wx, wy)
+    objects['theta'] = np.where(wx >= wy, 0.0, np.pi / 2)
+    objects['flux'] = flux
+    objects['cflux'] = numerator[yy, xx]
+    objects['npix'] = np.full(n, kernel.size, dtype=int)
+    hx, hy = kernel.shape[1] // 2, kernel.shape[0] // 2
+    objects['xmin'] = np.maximum(xx - hx, 0)
+    objects['xmax'] = np.minimum(xx + hx, nx - 1)
+    objects['ymin'] = np.maximum(yy - hy, 0)
+    objects['ymax'] = np.minimum(yy + hy, ny - 1)
+    edge = (xx - hx < 0) | (xx + hx > nx - 1) | (yy - hy < 0) | (yy + hy > ny - 1)
+    objects['flags'] = (np.where(edge, 8, 0) | np.where(measured, 0, 16)).astype(int)
+    objects['peak'] = data[yy, xx]
+    objects['xpeak'] = xx.astype(int)
+    objects['ypeak'] = yy.astype(int)
+    objects['thresh'] = np.full(n, float(nsigma))
+    objects['fwhm'] = 2.35482 * np.sqrt(wx * wy)
+    objects['snr_detect'] = snr[yy, xx]
+    objects['id'] = np.arange(1, n + 1)
+    cos, sin = np.cos(objects['theta']), np.sin(objects['theta'])
+    a2, b2 = objects['a']**2, objects['b']**2
+    objects['cxx'] = cos**2 / a2 + sin**2 / b2
+    objects['cyy'] = sin**2 / a2 + cos**2 / b2
+    objects['cxy'] = 2 * cos * sin * (1 / a2 - 1 / b2)
+    return objects
+
+
 def plotobj(image,objects):
     """ Plot objects on top of image."""
 
@@ -349,7 +467,9 @@ def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=3
     image : CCDData object
        The image to detect sources in.
     method : str, optional
-       Method to use.  Options are sep, native, dao, and iraf.  Default is native.
+       Method to use.  Options are sep, native, peaks, dao, and iraf.  Default is native.
+       "peaks" finds local maxima of a matched-filter S/N map and keeps
+       blended stars apart; use it in crowded fields.
     nsigma : float, optional
        Detection threshold in number of sigma.  Default is 1.5.
     fwhm : float, optional
@@ -407,6 +527,9 @@ def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=3
                          maskthresh=maskthresh,deblend_nthresh=deblend_nthresh,
                          deblend_cont=deblend_cont,kernel=kernel,
                          segmentation_map=segmentation_map)
+    elif method == 'peaks':
+        return peakdetect(image, nsigma=nsigma, fwhm=fwhm, kernel=kernel,
+                          maskthresh=maskthresh)
     elif method == 'native':
         return nativedetect(image, nsigma=nsigma, fwhm=fwhm, minarea=minarea,
                             kernel=kernel, maskthresh=maskthresh,
@@ -426,4 +549,4 @@ def detect(image,method='native',nsigma=1.5,fwhm=3.0,minarea=3,deblend_nthresh=3
         return objects
         
     else:
-        raise ValueError('Only sep, native, dao or iraf methods supported')
+        raise ValueError('Only sep, native, peaks, dao or iraf methods supported')

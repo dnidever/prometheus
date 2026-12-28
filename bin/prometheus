@@ -31,6 +31,11 @@ if __name__ == "__main__":
     parser.add_argument('files', type=str, nargs='+', help='Images FITS files or list.')
     parser.add_argument('-p','--psf', type=str, nargs=1, default='gaussian', help='PSF model type. Use auto to compare Gaussian, Moffat, and Penny.')
     parser.add_argument('--iterdet', type=int, nargs=1, default=0, help='Number of detection iterations.')
+    parser.add_argument('--detmethod', choices=('native', 'peaks', 'sep', 'dao', 'iraf'), default='native',
+                        help='Detection method. "peaks" finds matched-filter S/N maxima and suits crowded fields.')
+    parser.add_argument('--deblend', action='store_true', help='Split touching sources with the native detector.')
+    parser.add_argument('--detresidnoise', type=float, default=0.1,
+                        help='PSF-model error fraction added to residual-image noise for later detection iterations (0 = off).')
     parser.add_argument('--ndetsigma', type=float, nargs=1, default=1.5, help='Number of sigma above background for detection.')
     parser.add_argument('--snrthresh', type=float, nargs=1, default=5, help='Minimum S/N for sources')
     parser.add_argument('--psfsubnei', action='store_true', help='Subtract PSF neighbors.')
@@ -66,7 +71,7 @@ if __name__ == "__main__":
     t0 = time.time()
     files = args.files
     psftype = first_arg(args.psf)
-    iterdet = args.iterdet
+    iterdet = first_arg(args.iterdet)
     ndetsigma = first_arg(args.ndetsigma)
     snrthresh = first_arg(args.snrthresh)
     psfsubnei = args.psfsubnei
@@ -158,7 +163,8 @@ if __name__ == "__main__":
                                           lorder=lorder,psftrim=psftrim,recenter=not norecenter,reject=reject,
                                           apcorr=apcorr,verbose=verbose,fitmethod=args.fitmethod,
                                           lookup_korder=1 if args.lookup_interpolation == "bilinear" else 3,
-                                          lookup_core=args.lookup_core)
+                                          lookup_core=args.lookup_core,detmethod=args.detmethod,
+                                          native_deblend=args.deblend, detresid_noise=args.detresidnoise)
                 
             # Save the output
             if inpoutfile!='':
