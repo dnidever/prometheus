@@ -41,7 +41,11 @@ from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_scales
 
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'prometheus'))
-import dcr  # noqa: E402  (pure numpy/astropy; avoids importing the compiled package)
+try:
+    import dcr  # noqa: E402  (pure numpy/astropy; avoids importing the compiled package)
+except ModuleNotFoundError:
+    # Outside a source checkout (e.g. testing an installed wheel).
+    from prometheus import dcr  # noqa: E402
 
 GAIA_EPOCH_JYEAR = 2016.0
 

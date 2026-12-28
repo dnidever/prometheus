@@ -57,7 +57,7 @@ Repository = "https://github.com/dnidever/prometheus"
 build = "cp{39,310,311,312,313,314}-*"
 skip = "*-musllinux_*"
 test-requires = ["pytest"]
-test-sources = ["tests", ".github/scripts/smoke_wheel.py"]
+test-sources = ["tests", ".github/scripts/smoke_wheel.py", "validation/dcr_gaia_residuals.py"]
 test-command = [
   "python .github/scripts/smoke_wheel.py",
   "python -m pytest -q tests",
