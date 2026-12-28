@@ -543,6 +543,48 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
 
     stars = np.flatnonzero(~np.asarray(meastab['converged'], dtype=bool))
     out = meastab.copy()
+    # The kernel gives up on the whole exposure if any listed star is off the
+    # image (when not relocating), has an invalid amplitude, or has too small
+    # a fitting box. Such stars are common at crop edges with a multi-image
+    # master list; give them empty measurements here, as the Python path
+    # does, so the rest of the exposure keeps the native solver.
+    if stars.size:
+        ny, nx = data.shape
+        sx = np.asarray(meastab['x'], dtype=float)[stars]
+        sy = np.asarray(meastab['y'], dtype=float)[stars]
+        samp = np.asarray(meastab['amp'], dtype=float)[stars]
+        inside = (sx >= 0) & (sx < nx) & (sy >= 0) & (sy < ny)
+        with np.errstate(invalid='ignore'):
+            fx0 = np.maximum(np.floor(sx - fitradius), 0)
+            fx1 = np.minimum(np.ceil(sx + fitradius + 1), nx)
+            fy0 = np.maximum(np.floor(sy - fitradius), 0)
+            fy1 = np.minimum(np.ceil(sy + fitradius + 1), ny)
+        npix = (fx1 - fx0) * (fy1 - fy0)
+        boxok = npix > (4 if recenter else 1)
+        if recenter:
+            boxok &= ((fx1 - fx0) >= 2) & ((fy1 - fy0) >= 2)
+        validamp = np.isfinite(samp) & (samp >= 0)
+        if old_positions is not None:
+            # Relocation restores every old model itself and zeroes stars
+            # that land off the image; only skip stars it cannot handle.
+            usable = validamp & (~inside | boxok)
+        else:
+            usable = inside & validamp & boxok
+        # Off-image stars (no relocation) get an empty measurement, as in
+        # the Python path. Others keep their current amplitude and model
+        # for this sweep (no step).
+        offimage = stars[~usable & ~inside]
+        skipped = stars[~usable & inside]
+        for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
+            out[name][offimage] = 0
+        for name in ('dx', 'dy'):
+            out[name][skipped] = 0
+        bad = skipped[~np.isfinite(np.asarray(out['amp'], dtype=float)[skipped])]
+        out['amp'][bad] = 0
+        for name in _PIXEL_COVARIANCE:
+            if name in out.colnames:
+                out[name][stars[~usable]] = np.nan
+        stars = stars[usable]
     if not stars.size:
         return out, resid
     if weights is None:

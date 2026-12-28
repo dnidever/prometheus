@@ -3133,7 +3133,24 @@ py::object forced_amplitudes(
             bool solved = false;
             visit_psf(psf_type, [&](auto parse, auto evaluate) { solved = solve(parse, evaluate); });
             if (!solved) {
-                return py::none();
+                // Degenerate centroid system (for example no positive flux
+                // in the box): fit the amplitude at the fixed position, take
+                // no centroid step and report an undefined centroid
+                // covariance, so this visit carries no astrometric weight.
+                // Giving up here would send the whole exposure to Python.
+                double dot = 0, norm2 = 0;
+                fit_values([&](double model, double pixel, double wt) {
+                    dot += wt * model * pixel;
+                    norm2 += wt * model * model;
+                });
+                if (!std::isfinite(dot)) {
+                    return py::none();
+                }
+                fitted = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
+                dx = dy = 0.0;
+                variance_factor = norm2 > 0 ? 1.0 / norm2 : 0.0;
+                const double nan = std::numeric_limits<double>::quiet_NaN();
+                centroid_covariance = {nan, nan, nan};
             }
             if constexpr (Raw) {
                 // The residual keeps the model at the catalog position, so
