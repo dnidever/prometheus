@@ -309,6 +309,7 @@ def test_colour_slopes_recovers_slope_with_nuisance_terms():
 def test_gaia_residual_script_recovers_injected_dcr(tmp_path):
     # End to end through validation/dcr_gaia_residuals.py on synthetic cutouts:
     # catalog positions = Gaia at epoch + k1 (BP-RP - 1) tan z u + shift + noise.
+    pytest.importorskip('matplotlib')  # the script writes a summary plot
     import importlib.util, json, pathlib
     from astropy.io import fits
     from astropy.table import Table
