@@ -64,6 +64,80 @@ def dcr_shift(color, tan_z, zenith, k1, k2=0.0, c0=0.0):
     return size[..., None] * np.asarray(zenith)
 
 
+def _per_band(value, band, name):
+    """Look up a per-band coefficient: a number, or a dict keyed by band."""
+    if not isinstance(value, dict):
+        return float(value)
+    for key in (band, band.split('_')[0], 'all'):
+        if key in value:
+            return float(value[key])
+    raise KeyError(f'dcr {name} has no entry for band {band!r}')
+
+
+def visit_shifts(correction, objindex, imindex, jd, ra, dec, bands, ccds=None):
+    """Per-visit apparent shift (east, north; mas) of each source from DCR.
+
+    correction is the dict passed to forced(dcr=...):
+
+    'k1' : float or {band: float}
+       Linear coefficient, mas per unit colour per unit tan z.
+    'k2' : float or {band: float}, optional
+       Quadratic coefficient (default 0).
+    'color' : array, one per source (row of the master catalogue)
+       NaN where unknown: such sources get no colour shift.
+    'c0' : float
+       Reference colour.
+    'ccd_terms' : {(band, ccd): (east, north)}, optional
+       Constant colour slopes per CCD (mas per unit colour), as fitted by
+       fit_dcr(ccds=...) (band 'all' when it was fitted without bands).
+    'translations' : array (nexp, 2), optional
+       Per-exposure shift in mas, e.g. fit_dcr()['translation'].
+    'site', 'hour_angle' : optional, passed to refraction_geometry
+       (hour_angle per exposure, deg).
+
+    objindex, imindex, jd, ra, dec are per visit; bands (and ccds, if
+    ccd_terms are given) are per exposure. Returns an (n, 2) array; it is
+    the apparent position minus the true one, the same sign as dcr_shift.
+    """
+    objindex = np.asarray(objindex, dtype=int)
+    imindex = np.asarray(imindex, dtype=int)
+    color = np.asarray(correction['color'], dtype=float)
+    if 'c0' not in correction:
+        raise ValueError('dcr needs a reference colour c0')
+    c0 = float(correction['c0'])
+    nexp = len(bands)
+    k1 = np.array([_per_band(correction['k1'], str(b), 'k1') for b in bands])
+    k2 = np.array([_per_band(correction.get('k2', 0.0), str(b), 'k2') for b in bands])
+    hour_angle = correction.get('hour_angle')
+    if hour_angle is not None:
+        hour_angle = np.asarray(hour_angle, dtype=float)[imindex]
+    tan_z, zenith = refraction_geometry(jd, ra, dec, correction.get('site', CTIO), hour_angle)
+    dc = color[objindex] - c0
+    known = np.isfinite(dc) & np.isfinite(tan_z)
+    dc = np.where(known, dc, 0.0)
+    shift = dcr_shift(dc, np.where(known, tan_z, 0.0), np.nan_to_num(zenith),
+                      k1[imindex], k2[imindex], c0=0.0)
+    terms = correction.get('ccd_terms')
+    if terms:
+        if ccds is None or len(ccds) < nexp:
+            raise ValueError('dcr ccd_terms need a CCD label for every exposure')
+        table = {(str(b), str(c)): np.asarray(v, dtype=float) for (b, c), v in terms.items()}
+        per_exp = np.zeros((nexp, 2))
+        for j, (b, c) in enumerate(zip(bands, ccds)):
+            for key in ((str(b), str(c)), (str(b).split('_')[0], str(c)), ('all', str(c))):
+                if key in table:
+                    per_exp[j] = table[key]
+                    break
+        shift = shift + per_exp[imindex] * dc[:, None]
+    translations = correction.get('translations')
+    if translations is not None:
+        translations = np.asarray(translations, dtype=float)
+        if translations.shape != (nexp, 2):
+            raise ValueError('dcr translations must have shape (number of exposures, 2)')
+        shift = shift + np.nan_to_num(translations)[imindex]
+    return shift
+
+
 def _covariances(meastab, floor_mas):
     cov = np.empty((len(meastab), 2, 2))
     cov[:, 0, 0] = meastab['cov_east_east']
