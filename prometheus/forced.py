@@ -6,6 +6,7 @@ import numpy as np
 from astropy.coordinates import SkyCoord, search_around_sky
 from astropy.io import fits
 from astropy.wcs import WCS
+from astropy.wcs.utils import proj_plane_pixel_scales
 from astropy.time import Time
 from astropy.table import Table
 from scipy import optimize
@@ -25,12 +26,38 @@ except ImportError:
     forced_recenter_f32 = forced_recenter_f64 = None
 
 try:
+    from ._models_cpp import forced_recenter_raw_f32, forced_recenter_raw_f64
+except ImportError:
+    forced_recenter_raw_f32 = forced_recenter_raw_f64 = None
+
+try:
     from ._models_cpp import forced_bilinear_lookup
 except ImportError:
     forced_bilinear_lookup = False
 
 _PIXEL_COVARIANCE = ('cov_xx', 'cov_xy', 'cov_yy')
+# Internal measurement columns for step_control='source': each visit's
+# chi-square with the source at its trial and at its reference (last
+# accepted) position, over one box in the same residual image. Removed
+# before forced() returns.
+_STEP_CHISQ = ('_step_chisq_trial', '_step_chisq_ref')
 _SKY_COVARIANCE = ('cov_east_east', 'cov_east_north', 'cov_north_north')
+_MAG_PER_LN = 2.5 / np.log(10)
+# astrom_flag values in the object table.
+ASTROM_FIT = 0             # fitted with the requested weighting
+ASTROM_SNR_FALLBACK = 1    # centroid covariances unusable; flux S/N weights used
+ASTROM_NOT_UPDATED = 2     # no usable visits; previous position and motion kept
+ASTROM_LOW_SNR = 3         # combined S/N below min_astrometric_snr; held at the master position
+_ASTROMETRY_ERRORS = ('cenraerr', 'cendecerr', 'cenpmraerr', 'cenpmdecerr')
+
+
+def _inverse_variance(error):
+    """Inverse variance with zero weight for non-positive or non-finite errors."""
+    error = np.asarray(error, dtype=float)
+    weights = np.zeros(error.shape)
+    good = np.isfinite(error) & (error > 0)
+    weights[good] = 1.0 / error[good]**2
+    return weights
 
 
 def _covariance_matrix(packed):
@@ -220,6 +247,13 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
     objtab['converged'] = False
     objtab['niter'] = 0
     objtab['pm_fitted'] = False
+    # Astrometric uncertainties (east/north): mas at refepoch and mas/yr.
+    for name in _ASTROMETRY_ERRORS:
+        objtab[name] = np.nan
+    objtab['astrom_rchisq'] = np.nan
+    objtab['astrom_ndof'] = 0
+    objtab['astrom_flag'] = ASTROM_NOT_UPDATED
+    objtab['astrom_nclip'] = 0
     objtab['chisq'] = np.nan
     
     # Initial master list coordinates
@@ -240,12 +274,14 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
           ('ra',float),('dec',float),('x',float),('y',float),('amp',float),
           ('amp_error',float),('flux',float),('fluxerr',float),('damp',float),('dx',float),
           ('dxerr',float),('dy',float),('dyerr',float),('dra',float),
-          ('ddec',float),('sky',float),('chisq',float),('npix',int),('converged',bool)]
+          ('ddec',float),('visit_ra',float),('visit_dec',float),('sky',float),('chisq',float),
+          ('npix',int),('converged',bool),('astrom_used',bool)]
     dt.extend((name, float) for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE))
     nmeas = np.sum([f['nmeas'] for f in iminfo])
     #nmeas = np.sum(iminfo['nmeas'])
     meastab = Table(np.zeros(nmeas,dtype=np.dtype(dt)))
-    for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE, "dxerr", "dyerr"):
+    for name in (*_PIXEL_COVARIANCE, *_SKY_COVARIANCE, "dxerr", "dyerr",
+                 "visit_ra", "visit_dec"):
         meastab[name][:] = np.nan
     meascount = 0
     for i in range(nimages):
@@ -350,7 +386,7 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     flux = im.data[bbox.slices]
     weights = getattr(im, "_forced_weights", None)
     if weights is None:
-        wt = 1.0 / np.maximum(im.error[bbox.slices], 1)**2
+        wt = _inverse_variance(im.error[bbox.slices])
     else:
         wt = weights[bbox.slices]
     skyim = im.sky[bbox.slices]
@@ -406,7 +442,9 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
         f = flux.ravel()
         #e = err.ravel()
         #res = np.linalg.lstsq(np.atleast_2d(m).T,f)
-        res = optimize.nnls(np.atleast_2d(m).T,f)   # this is slightly faster than np.linalg.lstsq()
+        # Weighted, so that zero-weight (masked) pixels do not pull the flux.
+        root = np.sqrt(wt.ravel())
+        res = optimize.nnls(np.atleast_2d(m.ravel()*root).T,f*root)
         newamp = res[0][0]        
         #newamp = dln.wtslope(m,f,e)  # less accurate, but fast
         newpar = [newamp*initpar[0], initpar[1], initpar[2], 0.0]
@@ -472,12 +510,19 @@ def solveone(psf,im,cat,method='qr',bounds=None,fitradius=None,
     return result
 
 
-def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
+def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
+                  raw_steps=False, references=None):
     data = resid.data
+    if recenter and raw_steps:
+        kernels = (forced_recenter_raw_f64, forced_recenter_raw_f32)
+    elif recenter:
+        kernels = (forced_recenter_f64, forced_recenter_f32)
+    else:
+        kernels = (forced_amplitudes_f64, forced_amplitudes_f32)
     if data.dtype == np.float64:
-        kernel = forced_recenter_f64 if recenter else forced_amplitudes_f64
+        kernel = kernels[0]
     elif data.dtype == np.float32:
-        kernel = forced_recenter_f32 if recenter else forced_amplitudes_f32
+        kernel = kernels[1]
     else:
         return None
     native = groupfit_cpp.native_psf(psf, forced_bilinear_lookup)
@@ -498,19 +543,65 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
 
     stars = np.flatnonzero(~np.asarray(meastab['converged'], dtype=bool))
     out = meastab.copy()
+    # The kernel gives up on the whole exposure if any listed star is off the
+    # image (when not relocating), has an invalid amplitude, or has too small
+    # a fitting box. Such stars are common at crop edges with a multi-image
+    # master list; give them empty measurements here, as the Python path
+    # does, so the rest of the exposure keeps the native solver.
+    if stars.size:
+        ny, nx = data.shape
+        sx = np.asarray(meastab['x'], dtype=float)[stars]
+        sy = np.asarray(meastab['y'], dtype=float)[stars]
+        samp = np.asarray(meastab['amp'], dtype=float)[stars]
+        inside = (sx >= 0) & (sx < nx) & (sy >= 0) & (sy < ny)
+        with np.errstate(invalid='ignore'):
+            fx0 = np.maximum(np.floor(sx - fitradius), 0)
+            fx1 = np.minimum(np.ceil(sx + fitradius + 1), nx)
+            fy0 = np.maximum(np.floor(sy - fitradius), 0)
+            fy1 = np.minimum(np.ceil(sy + fitradius + 1), ny)
+        npix = (fx1 - fx0) * (fy1 - fy0)
+        boxok = npix > (4 if recenter else 1)
+        if recenter:
+            boxok &= ((fx1 - fx0) >= 2) & ((fy1 - fy0) >= 2)
+        validamp = np.isfinite(samp) & (samp >= 0)
+        if old_positions is not None:
+            # Relocation restores every old model itself and zeroes stars
+            # that land off the image; only skip stars it cannot handle.
+            usable = validamp & (~inside | boxok)
+        else:
+            usable = inside & validamp & boxok
+        # Off-image stars (no relocation) get an empty measurement, as in
+        # the Python path. Others keep their current amplitude and model
+        # for this sweep (no step).
+        offimage = stars[~usable & ~inside]
+        skipped = stars[~usable & inside]
+        for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
+            out[name][offimage] = 0
+        for name in ('dx', 'dy'):
+            out[name][skipped] = 0
+        bad = skipped[~np.isfinite(np.asarray(out['amp'], dtype=float)[skipped])]
+        out['amp'][bad] = 0
+        for name in _PIXEL_COVARIANCE:
+            if name in out.colnames:
+                out[name][stars[~usable]] = np.nan
+        stars = stars[usable]
     if not stars.size:
         return out, resid
     if weights is None:
-        weights = 1.0 / np.maximum(resid.error, 1)**2
+        weights = _inverse_variance(resid.error)
     psf_type, osamp, lookup_args = native
     if old_positions is not None or len(lookup_args) > 4:
         coarse = lookup_args[:4] or (np.empty(0), 0, 0, 0.0)
         previous = np.empty(0) if old_positions is None else old_positions
         lookup_args = (*coarse, previous, *lookup_args[4:])
+    extra = {}
+    if recenter and raw_steps and references is not None:
+        extra = dict(reference_x=np.ascontiguousarray(references[:, 0], dtype=float),
+                     reference_y=np.ascontiguousarray(references[:, 1], dtype=float))
     fitted = kernel(
         data, weights, meastab['x'], meastab['y'], meastab['amp'], stars,
         fitradius, psf_type, psf.params, psf.radius, osamp,
-        *lookup_args,
+        *lookup_args, **extra
     )
     if fitted is None:
         return None
@@ -522,6 +613,10 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None):
     if recenter and set(_PIXEL_COVARIANCE).issubset(out.colnames):
         for j, name in enumerate(_PIXEL_COVARIANCE):
             out[name][stars] = results[:, 6 + j] if results.shape[1] >= 9 else np.nan
+    if recenter and raw_steps and set(_STEP_CHISQ).issubset(out.colnames) \
+            and results.shape[1] >= 11:
+        for k, name in enumerate(_STEP_CHISQ):
+            out[name][stars] = results[:, 9 + k]
     data[:] = updated
     psf.niter += (3 if recenter else 2) * len(stars)
     return out, resid
@@ -610,10 +705,97 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     return out,resid
 
 
+# Largest |correlation| accepted for a 2x2 centroid covariance. Closer to 1,
+# the matrix is numerically singular and its Cholesky factor can fail.
+_MAX_CORRELATION = 1 - 1e-8
+
+
 def _valid_covariance(covariance):
+    """True where a 2x2 covariance is finite and safely positive definite.
+
+    Uses the correlation coefficient, which is scale free and avoids the
+    overflow of xx*yy for very large variances.
+    """
+    covariance = np.asarray(covariance, dtype=float)
     xx, xy, yy = covariance[:, 0, 0], covariance[:, 0, 1], covariance[:, 1, 1]
-    return (np.isfinite(covariance).all(axis=(1, 2)) & (xx > 0) & (yy > 0)
-            & (xx * yy > xy**2))
+    good = (np.isfinite(covariance).all(axis=(1, 2)) & (xx > 0) & (yy > 0)
+            & np.isfinite(np.sqrt(np.abs(xx))) & np.isfinite(np.sqrt(np.abs(yy))))
+    # Symmetric input only; _covariance_matrix guarantees this for packed values.
+    good &= covariance[:, 1, 0] == xy
+    with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+        corr = np.where(good, xy / (np.sqrt(np.where(good, xx, 1.0))
+                                    * np.sqrt(np.where(good, yy, 1.0))), np.inf)
+    return good & (np.abs(corr) < _MAX_CORRELATION)
+
+
+def _gls_astrometry(offsets, years, cov, use_motion, prior=None):
+    """Generalized least-squares position (and motion) from visit covariances.
+
+    prior, if given, is (offset, sigma): a Gaussian prior on the
+    reference-epoch position, centred on offset (east, north, mas) with
+    sigma mas on each axis, added as one pseudo-observation. ndof and
+    rchisq describe the visits only.
+
+    Returns (position, motion, fit_cov, ndof, rchisq), or None if the
+    covariances cannot be factored or the solution is not finite.
+    """
+    basis = np.broadcast_to(np.eye(2), (len(offsets), 2, 2))
+    if use_motion:
+        basis = np.concatenate((basis, years[:, None, None] * basis), axis=2)
+    try:
+        chol = np.linalg.cholesky(cov)
+        design = np.linalg.solve(chol, basis).reshape(-1, basis.shape[-1])
+        target = np.linalg.solve(chol, offsets[:, :, None]).ravel()
+        nvisit_rows = design.shape[0]
+        if prior is not None:
+            center, sigma = prior
+            extra = np.zeros((2, design.shape[1]))
+            extra[0, 0] = extra[1, 1] = 1.0 / sigma
+            design = np.vstack((design, extra))
+            target = np.concatenate((target, np.asarray(center, dtype=float) / sigma))
+        fit = np.linalg.lstsq(design, target, rcond=None)[0]
+        # Formal GLS covariance from the per-visit centroid covariances.
+        # astrom_rchisq reports how well those covariances describe the
+        # scatter; multiply the variances by it to get empirical errors.
+        fit_cov = np.linalg.pinv(design.T @ design)
+    except np.linalg.LinAlgError:
+        return None
+    if not (np.all(np.isfinite(fit)) and np.all(np.isfinite(np.diag(fit_cov)))):
+        return None
+    ndof = nvisit_rows - design.shape[1]
+    resid = (target - design @ fit)[:nvisit_rows]
+    rchisq = (np.sum(resid**2) / ndof) if ndof > 0 else np.nan
+    motion = fit[2:] if use_motion else np.zeros(2)
+    return fit[:2], motion, fit_cov, ndof, rchisq
+
+
+def _snr_astrometry(offsets, years, weight, use_motion):
+    """Weighted least squares with relative (flux S/N) weights.
+
+    The weights carry no absolute scale, so the covariance is scaled by
+    the residual scatter on each axis. Returns None if not finite.
+    """
+    design = np.ones((len(offsets), 1))
+    if use_motion:
+        design = np.column_stack((design, years))
+    scale = np.sqrt(weight)
+    wdesign = design * scale[:, None]
+    try:
+        coeffs = np.linalg.lstsq(wdesign, offsets * scale[:, None], rcond=None)[0]
+        unit_cov = np.linalg.pinv(wdesign.T @ wdesign)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(coeffs)):
+        return None
+    ndof = 2 * (len(offsets) - design.shape[1])
+    resid = (offsets - design @ coeffs) * scale[:, None]
+    # Scatter per axis (east, north), since the two can differ.
+    axis_rchisq = (np.sum(resid**2, axis=0) / (ndof // 2) if ndof > 0
+                   else np.full(2, np.nan))
+    # Same model for east and north: interleave to [e, n, mu_e, mu_n].
+    fit_cov = np.kron(unit_cov, np.diag(axis_rchisq))
+    motion = coeffs[1] if use_motion else np.zeros(2)
+    return coeffs[0], motion, fit_cov, ndof, np.mean(axis_rchisq)
 
 
 def _sky_centroid_covariance(wcs, projection, x, y, dec, covariance):
@@ -642,19 +824,98 @@ def _sky_centroid_covariance(wcs, projection, x, y, dec, covariance):
     return sky
 
 
+# Median of chi-square with one and two degrees of freedom.
+_CHI2_1_MEDIAN = 0.454936423119572
+_CHI2_2_MEDIAN = 2 * np.log(2)
+
+
+def _gls_distances(offsets, years, cov, position, motion):
+    """Squared Mahalanobis distance of each visit from the fitted track."""
+    resid = offsets - (position + years[:, None] * motion)
+    return np.einsum('ki,ki->k', resid, np.linalg.solve(cov, resid[:, :, None])[:, :, 0])
+
+
+def _snr_distances(offsets, years, weight, position, motion, keep):
+    """Squared distance per visit in units of the robust per-axis scatter."""
+    resid2 = weight[:, None] * (offsets - (position + years[:, None] * motion))**2
+    scale = np.median(resid2[keep], axis=0) / _CHI2_1_MEDIAN
+    scale = np.where(scale > 0, scale, 1.0)
+    return np.sum(resid2 / scale, axis=1)
+
+
+def _clipped_astrometry(fit, distances, nrows, clip, min_visits):
+    """Run fit(keep) and reject visits beyond clip sigma, iterating.
+
+    fit(keep) returns a result tuple (or None); distances(result, keep)
+    returns each visit's squared distance in noise units (2 dof). Rejected
+    visits are re-tested on every round, so they can return. The distances
+    are divided by their median relative to a chi-square with 2 dof (when
+    that is larger than 1), so underestimated covariances do not clip
+    good visits. Returns (result, keep).
+    """
+    keep = np.ones(nrows, dtype=bool)
+    result = fit(keep)
+    if clip is None or result is None:
+        return result, keep
+    for _ in range(5):
+        d2 = distances(result, keep)
+        scale = max(np.median(d2[keep]) / _CHI2_2_MEDIAN, 1.0)
+        new_keep = d2 / scale <= clip**2
+        if np.count_nonzero(new_keep) < min_visits or np.array_equal(new_keep, keep):
+            break
+        trial = fit(new_keep)
+        if trial is None:
+            break
+        result, keep = trial, new_keep
+    return result, keep
+
+
 def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
-                  minfitpm=3, mindeltat=365.25, weighting="centroid", active=None):
-    """Combine image centroid corrections in the reference sky tangent plane."""
+                  minfitpm=3, mindeltat=365.25, weighting="centroid", active=None,
+                  astrometric_floor_mas=0.0, astrometry_clip=None, position_prior_mas=None):
+    """Combine image centroid corrections in the reference sky tangent plane.
+
+    position_prior_mas, if set, adds a Gaussian prior of that width (mas,
+    per axis) pulling the reference-epoch position toward the master
+    position (cenra0, cendec0). It applies to the covariance-weighted fit
+    only; the S/N fallback has no absolute scale to weigh it against.
+
+    astrometric_floor_mas is added in quadrature to each visit's east and
+    north centroid errors (centroid weighting), for per-exposure WCS errors.
+    With astrometry_clip set, visits farther than that many sigma from the
+    fitted track (2-D distance) are left out of the fit; meastab
+    'astrom_used' records the visits kept and objtab 'astrom_nclip' the
+    number rejected.
+    """
     snr_valid = np.isfinite(meastab['amp_error']) & (meastab['amp_error'] > 0)
     has_covariance = np.zeros(len(meastab), dtype=bool)
     if weighting == 'centroid' and set(_SKY_COVARIANCE).issubset(meastab.colnames):
         cov = _covariance_matrix(np.column_stack([meastab[name] for name in _SKY_COVARIANCE]))
         has_covariance = _valid_covariance(cov)
+        if astrometric_floor_mas > 0:
+            cov = cov + astrometric_floor_mas**2 * np.eye(2)
     valid = ((meastab['npix'] > 0) & (meastab['amp'] > 0)
              & np.isfinite(meastab['dra']) & np.isfinite(meastab['ddec'])
              & (snr_valid | has_covariance))
     if active is not None:
         valid &= active[meastab['objindex']]
+    for name in (*_ASTROMETRY_ERRORS, 'astrom_rchisq'):
+        if name not in objtab.colnames:
+            objtab[name] = np.nan
+    if 'astrom_ndof' not in objtab.colnames:
+        objtab['astrom_ndof'] = 0
+    if 'astrom_flag' not in objtab.colnames:
+        objtab['astrom_flag'] = ASTROM_NOT_UPDATED
+    if 'astrom_nclip' not in objtab.colnames:
+        objtab['astrom_nclip'] = 0
+    if 'astrom_used' not in meastab.colnames:
+        meastab['astrom_used'] = False
+
+    def motion_allowed(rows):
+        times = dates[rows]
+        return bool(fitpm and len(np.unique(times)) >= minfitpm
+                    and np.ptp(times) >= mindeltat)
+
     if not np.any(valid):
         return objtab
 
@@ -663,6 +924,11 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
     revised = SkyCoord(meastab['ra'][valid] + meastab['dra'][valid],
                        meastab['dec'][valid] + meastab['ddec'][valid], unit='deg')
     east, north = origins[owners].spherical_offsets_to(revised)
+    prior_offsets = None
+    if position_prior_mas is not None:
+        masters = SkyCoord(objtab['cenra0'], objtab['cendec0'], unit='deg')
+        prior_east, prior_north = origins.spherical_offsets_to(masters)
+        prior_offsets = np.column_stack((prior_east.mas, prior_north.mas))
     offsets = np.zeros((len(meastab), 2))
     offsets[valid] = np.column_stack((east.mas, north.mas))
     dates = np.asarray(meastab['jd'])
@@ -679,37 +945,71 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
         indices = objindex[i]
         indices = np.asarray(indices, dtype=int)
         indices = indices[valid[indices]]
-        if not indices.size:
-            continue
-
-        objtab['chisq'][i] = np.mean(chisq[indices])
+        if indices.size:
+            objtab['chisq'][i] = np.mean(chisq[indices])
         measured = indices[has_covariance[indices]]
-        centroid_weighted = measured.size > 0
-        if centroid_weighted:
-            indices = measured
-        times = dates[indices]
-        use_motion = (fitpm and len(np.unique(times)) >= minfitpm
-                      and np.ptp(times) >= mindeltat)
-        if centroid_weighted:
-            # Whiten both coordinates together, retaining the east–north covariance.
-            basis = np.broadcast_to(np.eye(2), (len(indices), 2, 2))
-            if use_motion:
-                basis = np.concatenate((basis, years[indices, None, None] * basis), axis=2)
-            chol = np.linalg.cholesky(cov[indices])
-            design = np.linalg.solve(chol, basis).reshape(-1, basis.shape[-1])
-            target = np.linalg.solve(chol, offsets[indices, :, None]).ravel()
-            fit = np.linalg.lstsq(design, target, rcond=None)[0]
-            position = fit[:2]
-            motion = fit[2:] if use_motion else (0.0, 0.0)
-        elif use_motion:
-            design = np.column_stack((np.ones(indices.size), years[indices]))
-            scale = np.sqrt(weight[indices])
-            position, motion = np.linalg.lstsq(
-                design * scale[:, None], offsets[indices] * scale[:, None], rcond=None
-            )[0]
+        snr_indices = indices[use_snr[indices]]
+        meastab['astrom_used'][np.asarray(objindex[i], dtype=int)] = False
+        result = None
+        flag = ASTROM_FIT
+        used = indices[:0]
+        if measured.size:
+            rows = measured
+
+            prior = (None if prior_offsets is None
+                     else (prior_offsets[i], position_prior_mas))
+
+            def gls(keep, rows=rows, prior=prior):
+                return _gls_astrometry(offsets[rows[keep]], years[rows[keep]],
+                                       cov[rows[keep]], motion_allowed(rows[keep]), prior)
+
+            def gls_d2(result, keep, rows=rows):
+                return _gls_distances(offsets[rows], years[rows], cov[rows], *result[:2])
+
+            result, keep = _clipped_astrometry(gls, gls_d2, rows.size, astrometry_clip, 3)
+            used = rows[keep]
+        if result is None and snr_indices.size:
+            # No usable centroid covariance (or it could not be factored):
+            # fall back to flux S/N weights for this source.
+            if weighting == 'centroid':
+                flag = ASTROM_SNR_FALLBACK
+            rows = snr_indices
+
+            def snr(keep, rows=rows):
+                return _snr_astrometry(offsets[rows[keep]], years[rows[keep]],
+                                       weight[rows[keep]], motion_allowed(rows[keep]))
+
+            def snr_d2(result, keep, rows=rows):
+                return _snr_distances(offsets[rows], years[rows], weight[rows],
+                                      *result[:2], keep)
+
+            result, keep = _clipped_astrometry(snr, snr_d2, rows.size, astrometry_clip, 3)
+            used = rows[keep]
+        if result is not None:
+            use_motion = motion_allowed(used)
+            meastab['astrom_used'][used] = True
+            objtab['astrom_nclip'][i] = len(rows) - len(used)
+        if result is None:
+            # Nothing usable: keep the previous position and motion, report
+            # no uncertainties and leave the source out of this update.
+            objtab['astrom_flag'][i] = ASTROM_NOT_UPDATED
+            objtab['astrom_nclip'][i] = 0
+            objtab['pm_fitted'][i] = False
+            for name in (*_ASTROMETRY_ERRORS, 'astrom_rchisq'):
+                objtab[name][i] = np.nan
+            objtab['astrom_ndof'][i] = 0
+            continue
+        position, motion, fit_cov, ndof, rchisq = result
+        objtab['astrom_flag'][i] = flag
+
+        errors = np.sqrt(np.diag(fit_cov))
+        objtab['cenraerr'][i], objtab['cendecerr'][i] = errors[:2]
+        if use_motion:
+            objtab['cenpmraerr'][i], objtab['cenpmdecerr'][i] = errors[2:4]
         else:
-            position = np.average(offsets[indices], weights=weight[indices], axis=0)
-            motion = (0.0, 0.0)
+            objtab['cenpmraerr'][i] = objtab['cenpmdecerr'][i] = np.nan
+        objtab['astrom_rchisq'][i] = rchisq
+        objtab['astrom_ndof'][i] = max(ndof, 0)
 
         positions[i] = position
         updated[i] = True
@@ -878,9 +1178,12 @@ def average_photometry(objtab,meastab,objindex,iminfo):
         meas1 = meas1[usable]
         # Add up the flux for this filter for all usable measurements
         #   meastab has "objid" which we can use as an index into objtab and totalwt/totalfluxwt/ndet
-        totalwt[meas1['objid']-1,ufiltind] += 1.0/meas1['magerr']**2
-        totalfluxwt[meas1['objid']-1,ufiltind] += 2.5118864**meas1['mag'] * (1.0/meas1['magerr']**2)
-        ndet[meas1['objid']-1,ufiltind] += 1
+        # Inverse-variance mean in flux: f = 10**(-0.4 m), sigma_f = f*sigma_m/1.0857.
+        flux = 10.0**(-0.4*meas1['mag'])
+        fluxwt = 1.0/(flux*meas1['magerr']/_MAG_PER_LN)**2
+        np.add.at(totalwt[:,ufiltind], meas1['objid']-1, fluxwt)
+        np.add.at(totalfluxwt[:,ufiltind], meas1['objid']-1, flux*fluxwt)
+        np.add.at(ndet[:,ufiltind], meas1['objid']-1, 1)
 
     # Now average the photometry in each unique filter
     for i,f in enumerate(ufilters):
@@ -888,8 +1191,8 @@ def average_photometry(objtab,meastab,objindex,iminfo):
         objtab['ndet'+f] = ndet[:,i]
         if len(ind)>0:
             newflux = totalfluxwt[ind,i]/totalwt[ind,i]
-            newmag = 2.5*np.log10(newflux) 
-            newerr = np.sqrt(1.0/totalwt[ind,i])
+            newmag = -2.5*np.log10(newflux)
+            newerr = _MAG_PER_LN*np.sqrt(1.0/totalwt[ind,i])/newflux
             objtab[f+'mag'][ind] = newmag
             objtab[f+'magerr'][ind] = newerr
 
@@ -934,12 +1237,17 @@ class _ExposureStore:
             error = image.error
             image.data[:] -= image.sky
             invalid = ~np.isfinite(image.data)
+            if image.mask is not None:
+                # Bad-pixel masks (saturation, cosmetics, cosmic rays) carry
+                # no information; they must not enter the forced fits.
+                invalid |= np.asarray(image.mask) != 0
             image.data[invalid] = 0
             weights = np.array(error, dtype=np.float64, order='C', copy=True)
-            weights[invalid | ~np.isfinite(weights) | (weights <= 0)] = 1e30
-            np.maximum(weights, 1, out=weights)
+            invalid |= ~np.isfinite(weights) | (weights <= 0)
+            # Inverse variance in the image's own units; zero for unusable pixels.
             np.square(weights, out=weights)
-            np.reciprocal(weights, out=weights)
+            np.reciprocal(weights, out=weights, where=~invalid)
+            weights[invalid] = 0.0
             total_bytes = image.data.nbytes + weights.nbytes
             if self.ram_bytes + total_bytes <= self.budget_bytes:
                 # Detach the two planes from the original FITS metadata and sky.
@@ -966,17 +1274,31 @@ class _ExposureStore:
 
 
 def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
-                  projection_mode, projection_tolerance, weighting):
-    """Update one residual image and record independent centroid corrections."""
+                  projection_mode, projection_tolerance, weighting, selected=None,
+                  raw_steps=False, reference=None):
+    """Update one residual image and record independent centroid corrections.
+
+    ``selected`` is the boolean mask of this exposure's measurement rows
+    being fitted, or None for all of them. With raw_steps, the native kernel
+    reports full Gauss-Newton centroid steps with no per-exposure line
+    search or step limit (source-level step control); the Python fallback,
+    used only when the native kernel is unavailable, still limits its steps.
+    ``reference`` (raw_steps only) holds the same sources at their last
+    accepted tracks; the kernel then reports each visit's chi-square at the
+    trial and at the reference position for the step acceptance test.
+    """
     if not len(measurements):
         return
     psf, wcs = info['psf'], info['wcs']
     with store.open(index, info) as residual:
         epoch = Time(info['jd'], format='jd')
         projection = info.get('projection') if recenter else None
+        if projection is not None:
+            # Affine projections are anchored per source; use the rows fitted.
+            projection = projection.select(selected)
         ra, dec, x, y = compute_image_coordinates(
             objects, wcs, epoch, refepoch, projection=projection)
-        if projection_mode != 'exact' and 'projection' not in info:
+        if projection_mode != 'exact' and 'projection' not in info and selected is None:
             info['projection'] = build_projection(
                 projection_mode, wcs, residual.shape, np.column_stack((x, y)),
                 projection_tolerance)
@@ -988,7 +1310,13 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         if 'fitradius' not in info:
             info['fitradius'] = 0.5 * psf.fwhm()
         fitradius = info['fitradius']
-        native = _solve_native(psf, residual, proposed, fitradius, recenter, old_positions)
+        references = None
+        if raw_steps and recenter and reference is not None:
+            *_, ref_x, ref_y = compute_image_coordinates(
+                reference, wcs, epoch, refepoch, projection=projection)
+            references = np.column_stack((ref_x, ref_y))
+        native = _solve_native(psf, residual, proposed, fitradius, recenter, old_positions,
+                               raw_steps=raw_steps, references=references)
         if native is not None:
             result, residual = native
         else:
@@ -1015,6 +1343,9 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         measurements['damp'][:] = result['amp'] - measurements['amp']
         for name in ('amp', 'amp_error', 'dx', 'dy', 'chisq', 'npix'):
             measurements[name][:] = result[name]
+        if references is not None:
+            for name in _STEP_CHISQ:
+                measurements[name][:] = result[name]
         if recenter:
             for name in _PIXEL_COVARIANCE:
                 measurements[name][:] = result[name]
@@ -1029,6 +1360,10 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                 corrected_ra, corrected_dec = projection.to_world(np.column_stack((cx, cy))).T
             measurements['dra'][:] = (corrected_ra - ra + 180.0) % 360.0 - 180.0
             measurements['ddec'][:] = corrected_dec - dec
+            # The final flux pass resets dra/ddec; keep this visit's measured
+            # centroid on the sky for post-fit astrometric diagnostics.
+            measurements['visit_ra'][:] = corrected_ra % 360.0
+            measurements['visit_dec'][:] = corrected_dec
             if weighting == 'centroid':
                 covariance = _covariance_matrix(np.column_stack(
                     [result[name] for name in _PIXEL_COVARIANCE]))
@@ -1040,12 +1375,154 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
             measurements['ddec'][:] = 0
 
 
+def _paired_totals(meastab, nobj):
+    """Per-source totals of the trial and reference step chi-squares.
+
+    Only visits with both values count, so the two sums cover the same
+    visits; the third return value is that number of visits.
+    """
+    trial = np.asarray(meastab[_STEP_CHISQ[0]], dtype=float)
+    ref = np.asarray(meastab[_STEP_CHISQ[1]], dtype=float)
+    good = (np.asarray(meastab['npix']) > 0) & np.isfinite(trial) & np.isfinite(ref)
+    owners = np.asarray(meastab['objindex'])[good]
+    return (np.bincount(owners, weights=trial[good], minlength=nobj),
+            np.bincount(owners, weights=ref[good], minlength=nobj),
+            np.bincount(owners, minlength=nobj))
+
+
+def _mean_chisq(meastab, nobj):
+    """Per-source mean of the per-visit reduced chi-square (NaN if none)."""
+    npix = np.asarray(meastab['npix'], dtype=float)
+    chisq = np.asarray(meastab['chisq'], dtype=float)
+    good = (npix > 0) & np.isfinite(chisq)
+    owners = np.asarray(meastab['objindex'])[good]
+    total = np.bincount(owners, weights=chisq[good], minlength=nobj)
+    count = np.bincount(owners, minlength=nobj)
+    out = np.full(nobj, np.nan)
+    np.divide(total, count, out=out, where=count > 0)
+    return out
+
+
+def _combined_snr(meastab, nobj):
+    """sqrt(sum over visits of (amp/amp_error)^2) per source."""
+    amp = np.asarray(meastab['amp'], dtype=float)
+    err = np.asarray(meastab['amp_error'], dtype=float)
+    good = (np.asarray(meastab['npix']) > 0) & np.isfinite(amp) & np.isfinite(err) & (err > 0)
+    owners = np.asarray(meastab['objindex'])[good]
+    return np.sqrt(np.bincount(owners, weights=(amp[good] / err[good])**2, minlength=nobj))
+
+
+class _SourceSteps:
+    """Source-level step limiting and acceptance for forced astrometry.
+
+    Each sweep measures, in every exposure, a source's chi-square with it at
+    its current (trial) track and at its last accepted (reference) track,
+    over the same pixel box in the same residual image (see reference()).
+    review() sums both over the visits: if the trial total is higher (by
+    more than 1e-3 plus a 1e-8 fraction, so rounding does not count), the
+    last move is halved (undone after three halvings) and the step limit
+    halved. Comparing within one sweep keeps neighbours' moves and the
+    moving fit box out of the test; a faint source's real improvement is
+    smaller than either. limit() caps the move proposed by the combined
+    fit. Moves are held as east/north mas offsets and mas/yr motion changes
+    from the accepted track.
+    """
+    _MAX_HALVINGS = 3
+
+    def __init__(self, objects, limit_mas, span):
+        n = len(objects)
+        self.base_limit = float(limit_mas)
+        self.span = span
+        self.limit_mas = np.full(n, self.base_limit)
+        self.have_ref = np.zeros(n, dtype=bool)
+        self.ref_track = np.zeros((n, 4))   # ra, dec (deg), pmra, pmdec
+        self.step = np.zeros((n, 4))        # east, north (mas), dpmra, dpmdec
+        self.halvings = np.zeros(n, dtype=int)
+
+    @staticmethod
+    def _track(objects, rows):
+        return np.column_stack([np.asarray(objects[name][rows], dtype=float)
+                                for name in ('cenra', 'cendec', 'cenpmra', 'cenpmdec')])
+
+    def _place(self, objects, rows):
+        ref = self.ref_track[rows]
+        origin = SkyCoord(ref[:, 0], ref[:, 1], unit='deg')
+        moved = origin.spherical_offsets_by(self.step[rows, 0] * u.mas,
+                                            self.step[rows, 1] * u.mas)
+        objects['cenra'][rows] = moved.ra.deg
+        objects['cendec'][rows] = moved.dec.deg
+        objects['cenpmra'][rows] = ref[:, 2] + self.step[rows, 2]
+        objects['cenpmdec'][rows] = ref[:, 3] + self.step[rows, 3]
+
+    def reference(self, objects):
+        """objects with each source's track set to its last accepted one."""
+        track = np.where(self.have_ref[:, None], self.ref_track,
+                         self._track(objects, slice(None)))
+        return Table(track, names=('cenra', 'cendec', 'cenpmra', 'cenpmdec'))
+
+    def review(self, objects, meastab, fit_now):
+        """Accept or reject the last move of each source in fit_now."""
+        trial, ref, count = _paired_totals(meastab, len(objects))
+        worse = (fit_now & self.have_ref & (count > 0)
+                 & (trial > ref * (1 + 1e-8) + 1e-3))
+        rejected = worse & np.any(self.step != 0, axis=1)
+        rows = np.flatnonzero(rejected)
+        if rows.size:
+            self.halvings[rows] += 1
+            undo = rows[self.halvings[rows] > self._MAX_HALVINGS]
+            self.step[rows] *= 0.5
+            self.step[undo] = 0.0
+            self.limit_mas[rows] *= 0.5
+            self._place(objects, rows)
+        accept = np.flatnonzero(fit_now & ~rejected)
+        self.have_ref[accept] = True
+        self.ref_track[accept] = self._track(objects, accept)
+        self.halvings[accept] = 0
+        grow = accept[self.have_ref[accept]]
+        self.limit_mas[grow] = np.minimum(2 * self.limit_mas[grow], self.base_limit)
+        return rejected
+
+    def limit(self, base, objects, fit_now):
+        """Cap the moves the combined fit proposed; return which were capped."""
+        rows = np.flatnonzero(fit_now)
+        limited = np.zeros(len(objects), dtype=bool)
+        if not rows.size:
+            return limited
+        old = SkyCoord(base['cenra'][rows], base['cendec'][rows], unit='deg')
+        new = SkyCoord(objects['cenra'][rows], objects['cendec'][rows], unit='deg')
+        east, north = old.spherical_offsets_to(new)
+        dpm = np.column_stack((objects['cenpmra'][rows] - base['cenpmra'][rows],
+                               objects['cenpmdec'][rows] - base['cenpmdec'][rows]))
+        size = np.hypot(east.mas, north.mas) + self.span * np.hypot(dpm[:, 0], dpm[:, 1])
+        factor = np.ones(rows.size)
+        over = size > self.limit_mas[rows]
+        factor[over] = self.limit_mas[rows][over] / size[over]
+        limited[rows[over]] = True
+        self.step[rows] = np.column_stack((east.mas * factor, north.mas * factor,
+                                           dpm * factor[:, None]))
+        self._place(objects, rows)
+        return limited
+
+
+def _position_sigma(objtab, span):
+    """Combined position and span-scaled motion uncertainty in mas; 0 if unknown."""
+    position = np.hypot(np.asarray(objtab['cenraerr'], dtype=float),
+                        np.asarray(objtab['cendecerr'], dtype=float))
+    motion = np.hypot(np.asarray(objtab['cenpmraerr'], dtype=float),
+                      np.asarray(objtab['cenpmdecerr'], dtype=float))
+    motion = np.where(np.isfinite(motion), motion, 0.0)
+    sigma = np.hypot(position, span * motion)
+    return np.where(np.isfinite(sigma), sigma, 0.0)
+
+
 def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            verbose=True, *, minfitpm=3, mindeltat=365.25,
            position_tolerance=0.001, flux_tolerance=0.001, scratch_dir=None,
            ram_budget_mib=256, projection_mode='exact', projection_tolerance_mas=0.1,
            astrometry_weighting='centroid', master_method='catalog', master_options=None,
-           freeze_converged=True):
+           freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None,
+           relative_tolerance=None, step_control='visit', step_limit_mas=None,
+           position_prior_mas=None, min_astrometric_snr=None):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1053,6 +1530,15 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     reference epoch is the mean observation date. Position convergence is
     measured in arcseconds across the observing span. Flux convergence is
     measured relative to amplitude or its uncertainty, whichever is larger.
+
+    relative_tolerance, if set, also accepts changes below that fraction of
+    the source's own uncertainty: a position change (plus span times the
+    motion change) below relative_tolerance times the combined position and
+    span-scaled motion error, and a flux change below relative_tolerance
+    times amp_error. The absolute tolerances still apply, so bright sources
+    are judged as before; faint or crowded sources whose fits jitter well
+    inside their errors are allowed to converge. Sources without finite
+    astrometric errors use the absolute tolerance alone.
 
     Cache up to ram_budget_mib MiB of residual and inverse-variance planes in RAM.
     Exposures that do not fit spill to temporary files under scratch_dir
@@ -1070,6 +1556,44 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     The astrometric fit uses per-visit centroid covariance by default.
     Set astrometry_weighting='snr' to use flux S/N weighting.
 
+    astrometric_floor_mas adds a per-visit error in quadrature to the east
+    and north centroid errors, for per-exposure WCS errors (centroid
+    weighting only; S/N weights are relative). astrometry_clip, if set,
+    rejects visits more than that many sigma (2-D) from the fitted track,
+    iterating up to five times; the measurement column 'astrom_used' and
+    the source column 'astrom_nclip' record the result.
+
+    step_control chooses where centroid steps are limited and accepted.
+    'visit' (the default) line-searches and limits each exposure's step to
+    0.5 px before the exposures are combined. 'source' takes each
+    exposure's full Gauss-Newton step, combines them, limits the combined
+    move (position change plus span times the motion change) to
+    step_limit_mas (default half the median pixel scale), and accepts it
+    only if the source's total chi-square over all exposures does not rise.
+    The next sweep measures each exposure's chi-square at the new and at
+    the last accepted track over the same pixels in the same residual
+    image, so neither the moving fit box nor neighbours' changes between
+    sweeps enter the comparison. A rejected move is halved (at most three
+    times, then undone) and that source's step limit halved; an accepted
+    move doubles the limit back toward step_limit_mas.
+
+    position_prior_mas, if set, adds a Gaussian prior of that width (mas,
+    per axis) pulling each source's reference-epoch position toward its
+    master position (centroid weighting only).
+
+    min_astrometric_snr, if set, holds sources whose combined flux S/N over
+    all exposures (sqrt of the summed (amp/amp_error)^2, from the first
+    sweep at the master positions) is below it: they keep the master
+    position with no proper motion, get astrom_flag 3 and NaN astrometric
+    errors, and only their fluxes are fitted. 'astrom_snr' records the S/N
+    for every source.
+
+    objects.meta['sweep_log'] lists, for each sweep, how many active
+    sources failed the position test, the flux test, or both, and (with
+    step_control='source') how many moves were limited or rejected. The
+    source column 'conv_fail' holds the last sweep's failures as bits:
+    1 position, 2 flux, 4 non-finite chi-square.
+
     Set projection_mode to 'affine' or 'polynomial' to test native WCS
     approximations during sweeps. The output uses the full WCS.
 
@@ -1083,6 +1607,26 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
         raise ValueError('ram_budget_mib must be finite and non-negative')
     if astrometry_weighting not in ('centroid', 'snr'):
         raise ValueError('astrometry_weighting must be centroid or snr')
+    if not (np.isfinite(astrometric_floor_mas) and astrometric_floor_mas >= 0):
+        raise ValueError('astrometric_floor_mas must be finite and non-negative')
+    if astrometry_clip is not None and not (np.isfinite(astrometry_clip) and astrometry_clip > 0):
+        raise ValueError('astrometry_clip must be None or a positive number of sigma')
+    if relative_tolerance is not None and not (np.isfinite(relative_tolerance)
+                                               and relative_tolerance > 0):
+        raise ValueError('relative_tolerance must be None or a positive fraction of sigma')
+    if step_control not in ('visit', 'source'):
+        raise ValueError("step_control must be 'visit' or 'source'")
+    if step_limit_mas is not None and not (np.isfinite(step_limit_mas) and step_limit_mas > 0):
+        raise ValueError('step_limit_mas must be None or positive and finite')
+    if position_prior_mas is not None and not (np.isfinite(position_prior_mas)
+                                               and position_prior_mas > 0):
+        raise ValueError('position_prior_mas must be None or positive and finite')
+    if min_astrometric_snr is not None and not (np.isfinite(min_astrometric_snr)
+                                                and min_astrometric_snr >= 0):
+        raise ValueError('min_astrometric_snr must be None or non-negative and finite')
+    source_steps = step_control == 'source'
+    if source_steps and forced_recenter_raw_f64 is None:
+        raise ValueError("step_control='source' needs the native forced kernels")
     if projection_mode not in ('exact', 'affine', 'polynomial'):
         raise ValueError('projection_mode must be exact, affine or polynomial')
     if not 0 < projection_tolerance_mas < np.inf:
@@ -1119,12 +1663,26 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     span = np.max(np.abs(dates - refepoch.jd)) / 365.25
 
     settled = False
-    frozen = np.zeros(len(objects), dtype=bool)
-    stable_last_sweep = np.zeros(len(objects), dtype=bool)
+    nobj = len(objects)
+    frozen = np.zeros(nobj, dtype=bool)
+    stable_last_sweep = np.zeros(nobj, dtype=bool)
+    held = np.zeros(nobj, dtype=bool)
+    objects['astrom_snr'] = np.nan
+    objects['conv_fail'] = 0
+    sweep_log = []
+    if source_steps:
+        if step_limit_mas is None:
+            scales = [np.mean(proj_plane_pixel_scales(info['wcs'])) * 3.6e6 for info in iminfo]
+            step_limit_mas = 0.5 * float(np.median(scales))
+        step_state = _SourceSteps(objects, step_limit_mas, span)
+        for name in _STEP_CHISQ:
+            measurements[name] = np.full(len(measurements), np.nan)
     with ExitStack() as storage:
         store = _ExposureStore(storage, int(ram_budget_mib * 1024**2), scratch_dir)
         for iteration in range(maxiter + 2):
             final = iteration > maxiter or settled
+            reference = (step_state.reference(objects)
+                         if source_steps and iteration > 0 and not final else None)
             for i, info in enumerate(iminfo):
                 start = info['startmeas']
                 rows = measurements[start:start + info['nmeas']]
@@ -1141,31 +1699,76 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                               recenter=iteration > 0 and not final,
                               projection_mode=projection_mode,
                               projection_tolerance=projection_tolerance_mas,
-                              weighting=astrometry_weighting)
+                              weighting=astrometry_weighting,
+                              selected=selected, raw_steps=source_steps,
+                              reference=None if reference is None
+                              else reference[fitted['objindex']])
                 if selected is not None:
                     rows[selected] = fitted
             if final:
                 break
             if iteration == 0:
+                objects['astrom_snr'] = _combined_snr(measurements, nobj)
+                if min_astrometric_snr is not None:
+                    held = ~(objects['astrom_snr'] >= min_astrometric_snr)
+                    objects['astrom_flag'][held] = ASTROM_LOW_SNR
+                    objects['pm_fitted'][held] = False
+                    for name in (*_ASTROMETRY_ERRORS, 'astrom_rchisq'):
+                        objects[name][held] = np.nan
                 continue
 
             active = ~frozen
             previous = objects[active]
+            fit_now = active & ~held
+            rejected = limited = np.zeros(nobj, dtype=bool)
+            if source_steps:
+                rejected = step_state.review(objects, measurements, fit_now)
+                fit_now &= ~rejected
+                proposal_base = objects.copy()
             update_object(objects, measurements, indices, refepoch, fitpm=fitpm,
                           minfitpm=minfitpm, mindeltat=mindeltat, weighting=astrometry_weighting,
-                          active=active)
+                          astrometric_floor_mas=astrometric_floor_mas,
+                          astrometry_clip=astrometry_clip,
+                          position_prior_mas=position_prior_mas,
+                          active=fit_now)
+            if source_steps:
+                limited = step_state.limit(proposal_base, objects, fit_now)
+            other = active & ~fit_now
+            if np.any(other):
+                objects['chisq'][other] = _mean_chisq(measurements, nobj)[other]
             current = objects[active]
             old = SkyCoord(previous['cenra'], previous['cendec'], unit='deg')
             new = SkyCoord(current['cenra'], current['cendec'], unit='deg')
             motion_change = np.hypot(current['cenpmra'] - previous['cenpmra'],
                                      current['cenpmdec'] - previous['cenpmdec'])
             stable = old.separation(new).arcsec + span * motion_change / 1000
+            limit = np.full(len(current), position_tolerance)
             scale = np.maximum(np.maximum(measurements['amp'], measurements['amp_error']), 1)
-            bad = np.abs(measurements['damp']) > flux_tolerance * scale
+            flux_limit = flux_tolerance * scale
+            if relative_tolerance is not None:
+                limit = np.maximum(limit, _position_sigma(current, span) * relative_tolerance / 1000)
+                amp_error = np.asarray(measurements['amp_error'], dtype=float)
+                amp_error = np.where(np.isfinite(amp_error), amp_error, 0.0)
+                flux_limit = np.maximum(flux_limit, relative_tolerance * amp_error)
+            bad = np.abs(measurements['damp']) > flux_limit
             flux_unstable = np.zeros(len(objects), dtype=bool)
             flux_unstable[measurements['objindex'][bad]] = True
-            converged = ((stable < position_tolerance) & ~flux_unstable[active]
-                         & np.isfinite(current['chisq']))
+            position_fail = ~(stable < limit)
+            flux_fail = flux_unstable[active]
+            chisq_fail = ~np.isfinite(current['chisq'])
+            converged = ~position_fail & ~flux_fail & ~chisq_fail
+            objects['conv_fail'][active] = (position_fail * 1 + flux_fail * 2
+                                            + chisq_fail * 4)
+            sweep_log.append(dict(
+                sweep=iteration, active=int(np.count_nonzero(active)),
+                converged=int(np.count_nonzero(converged)),
+                fail_position_only=int(np.count_nonzero(position_fail & ~flux_fail)),
+                fail_flux_only=int(np.count_nonzero(flux_fail & ~position_fail)),
+                fail_both=int(np.count_nonzero(position_fail & flux_fail)),
+                fail_chisq=int(np.count_nonzero(chisq_fail)),
+                steps_limited=int(np.count_nonzero(limited)),
+                steps_rejected=int(np.count_nonzero(rejected)),
+                held_low_snr=int(np.count_nonzero(held & active))))
             objects['converged'][active] = converged
             objects['niter'][active] = iteration
             if freeze_converged:
@@ -1175,10 +1778,23 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
             else:
                 settled = np.all(objects['converged'] | ~np.isfinite(objects['chisq']))
             if verbose:
+                entry = sweep_log[-1]
                 print(f'Sweep {iteration}: {np.count_nonzero(objects["converged"])} '
-                      f'of {len(objects)} sources converged')
+                      f'of {len(objects)} sources converged; failing position '
+                      f'{entry["fail_position_only"]}, flux {entry["fail_flux_only"]}, '
+                      f'both {entry["fail_both"]}'
+                      + (f'; steps limited {entry["steps_limited"]}, rejected '
+                         f'{entry["steps_rejected"]}' if source_steps else ''))
 
     objects.meta['astrometry_weighting'] = astrometry_weighting
+    objects.meta['astrometric_floor_mas'] = float(astrometric_floor_mas)
+    objects.meta['astrometry_clip'] = astrometry_clip
+    objects.meta['relative_tolerance'] = relative_tolerance
+    objects.meta['step_control'] = step_control
+    objects.meta['step_limit_mas'] = step_limit_mas
+    objects.meta['position_prior_mas'] = position_prior_mas
+    objects.meta['min_astrometric_snr'] = min_astrometric_snr
+    objects.meta['sweep_log'] = sweep_log
     objects.meta['projection_mode'] = projection_mode
     objects.meta['projection_exposures'] = sum(info.get('projection') is not None for info in iminfo)
     objects.meta.update(residual_ram_bytes=store.ram_bytes,
@@ -1202,4 +1818,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
         rows['flux'][measured] = rows['amp'][measured] * normalization
         rows['fluxerr'][measured] = rows['amp_error'][measured] * normalization
     measurements = make_magnitudes(measurements, iminfo)
+    for name in _STEP_CHISQ:
+        if name in measurements.colnames:
+            measurements.remove_column(name)
     return average_photometry(objects, measurements, indices, iminfo), measurements

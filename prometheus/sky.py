@@ -69,10 +69,10 @@ def sepsky(image,box_size=(64,64),filter_size=(3,3)):
 def photutilsky(image, box_size=(50,50), filter_size=(3,3)):
     """ Estimate sky background using photutils."""
 
+    from photutils.background import Background2D, MedianBackground
+
     sigma_clip = SigmaClip(sigma=3.)
-    bkg_estimator = MedianBackground()
-    from photutils.background import Background2D, MedianBackground, MADStdBackgroundRMS
 
     bkg = Background2D(image.data, box_size, mask=image.mask, filter_size=filter_size,
-                       sigma_clip=sigma_clip)
+                       sigma_clip=sigma_clip, bkg_estimator=MedianBackground())
     return bkg.background

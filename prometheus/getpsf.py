@@ -626,8 +626,7 @@ class PSFFitter(object):
                               np.array([np.inf,np.minimum(x0orig+2,bbox.shape[1]-1),np.minimum(y0orig+2,bbox.shape[0]-1),np.inf]))
                     # the image still has sky in it, use sky (nosky=False)
                     if np.isfinite(psf.fwhm())==False:
-                        print('nan fwhm')
-                        import pdb; pdb.set_trace()
+                        raise ValueError('PSF FWHM is not finite for parameters '+str(psf.params))
                     pars,perror,model = psf.fit(image,[amp,x0,y0],nosky=False,retpararray=True,niter=5,bounds=bounds)
                     xcen += (pars[1]-x0)
                     ycen += (pars[2]-y0)
@@ -821,12 +820,26 @@ class PSFFitter(object):
         # Inside model() the parameters are limited to the PSF bounds()
         f0 = obj_func(start_point,m=m)
         # Do our own line search with three points and a quadratic fit.
-        f1 = obj_func(start_point+0.5*search_gradient)
-        f2 = obj_func(start_point+search_gradient)
+        # Trial shapes may leave the model's valid domain (for example a
+        # Moffat beta <= 1); halve the search vector until both are valid.
+        def trial(scale):
+            try:
+                value = obj_func(start_point+scale*search_gradient)
+            except ValueError:
+                return np.inf
+            return value if np.isfinite(value) else np.inf
+        scale = 1.0
+        f1, f2 = trial(0.5), trial(1.0)
+        while not (np.isfinite(f1) and np.isfinite(f2)) and scale > 1/64:
+            scale *= 0.5
+            f1, f2 = trial(0.5*scale), trial(scale)
+        if not (np.isfinite(f1) and np.isfinite(f2)):
+            return 0.0, np.zeros_like(search_gradient)
+        search_gradient = scale*search_gradient
         alpha = utils.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
-        alpha = np.minimum(np.maximum(alpha,0.0),1.0)  # 0<alpha<1
         if ~np.isfinite(alpha):
             alpha = 1.0
+        alpha = np.minimum(np.maximum(alpha,0.0),1.0)  # 0<alpha<1
         # Use scipy.optimize.line_search()
         #grad0 = obj_grad(start_point,m=m,jac=jac)        
         #alpha,fc,gc,new_fval,old_fval,new_slope = line_search(obj_func, obj_grad, start_point, search_gradient, grad0,f0,maxiter=3)

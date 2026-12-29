@@ -42,6 +42,66 @@ sweeps. A sweep that fails either test resets the consecutive count.
   amplitude, its uncertainty, and 1 count. The default factor is 0.001
   (0.1%).
 
+These absolute tolerances suit bright, isolated sources. A faint source in
+a crowded field can have centroid errors of tens of mas, and its fit moves
+by a few mas each sweep as its neighbours are refitted, so it may never get
+below 1 mas and instead runs to ``maxiter``. Set ``relative_tolerance`` (for
+example 0.1) to also accept changes below that fraction of the source's own
+uncertainty: the position test then uses the larger of
+``position_tolerance`` and ``relative_tolerance`` times the combined
+position error and span-scaled proper-motion error (``cenraerr``,
+``cendecerr``, ``cenpmraerr``, ``cenpmdecerr``), and the flux test uses the
+larger of the absolute limit and ``relative_tolerance`` times
+``amp_error``. Bright sources are judged as before. Sources without finite
+astrometric errors use the absolute tolerance alone. The option is off by
+default and is recorded in ``objects.meta['relative_tolerance']``.
+
+By default each exposure line-searches its own centroid step and limits it
+to 0.5 px before the exposures are combined (``step_control='visit'``).
+For faint sources this per-exposure decision often rejects the step or
+flips between exposures from sweep to sweep, so sources either never move
+or never settle. With ``step_control='source'`` each exposure reports its
+full Gauss-Newton step, linearized at the best amplitude for the current
+position. The combined fit proposes one move per source, limited to
+``step_limit_mas`` (default half the median pixel scale) for the position
+change plus the time span times the proper-motion change. A move is kept
+only if the source's total chi-square over all exposures does not rise. On
+the next sweep each exposure measures the chi-square with the source at the
+new and at the last accepted track, over the same pixels in the same
+residual image, so the comparison is not swayed by the fitting box moving
+or by neighbours changing between sweeps. A rejected move is halved, at most three times,
+then undone, and that source's step limit is halved; each accepted move
+doubles the limit back up. ``position_prior_mas`` adds a Gaussian prior of
+that width pulling each source toward its master position (centroid
+weighting only). ``min_astrometric_snr`` holds sources whose combined flux
+S/N from the first sweep, ``astrom_snr``, is below the threshold at their
+master position with no proper motion (``astrom_flag`` 3); only their
+fluxes are fitted. All three are off by default.
+
+The measurement columns ``visit_ra`` and ``visit_dec`` keep each visit's
+last measured centroid on the sky (``dra`` and ``ddec`` are reset by the
+final flux pass). With the sky centroid covariances they are the input to
+``prometheus.dcr.fit_dcr``, which measures differential chromatic
+refraction: one coefficient per band (mas per magnitude of colour per unit
+tan z, along the direction to the zenith) and optionally a translation per
+exposure, solved jointly with every star's position and proper motion.
+With ``ccds`` (a CCD label per exposure) it also fits a constant colour
+slope for each band and CCD, for colour terms fixed to the focal plane
+such as lateral colour in the optics; these are relative (their mean over
+groups is not constrained). ``fixed_ccd_terms`` instead removes terms
+measured elsewhere, for example against Gaia with
+``validation/dcr_gaia_residuals.py``, in the same colour.
+``prometheus.dcr.refraction_geometry`` gives tan z and the zenith
+direction for a site (CTIO by default) and ``prometheus.dcr.dcr_shift``
+evaluates the model. See ``DCR_PLAN.md`` for the scheme. Applying the
+correction inside ``forced`` is not implemented yet.
+
+``objects.meta['sweep_log']`` has one entry per sweep with the number of
+active sources failing the position test only, the flux test only, both,
+or with a non-finite chi-square, and (source step control) how many moves
+were limited or rejected. The source column ``conv_fail`` gives the last
+sweep's failures as bits: 1 position, 2 flux, 4 chi-square.
+
 Frozen source models remain in the exposure residuals. The final flux pass
 includes every source. Set ``freeze_converged=False`` to revisit every
 source on each sweep.
@@ -66,6 +126,36 @@ at the reference epoch, which is the mean observation time unless
 in ``sources.meta["refepoch_jd"]``. The ``cenpmra`` and ``cenpmdec`` columns
 hold μₐ cos δ and μδ in milliarcseconds per year. Use ``pm_fitted`` to check
 which sources had their motion fit.
+
+Astrometric uncertainties are in ``cenraerr`` and ``cendecerr`` (mas, east
+and north at the reference epoch) and ``cenpmraerr`` and ``cenpmdecerr``
+(mas/yr). With centroid weighting they are formal errors from the visit
+covariances; ``astrom_rchisq`` is the reduced χ² of the astrometric fit over
+``astrom_ndof`` degrees of freedom, so multiplying the variances by it gives
+empirical errors. ``astrom_flag`` is 0 when the source was fitted with the
+requested weighting, 1 when it fell back to flux S/N weights because no
+visit had a usable covariance, and 2 when nothing usable was left and the
+previous position and motion were kept (errors are then NaN).
+
+Formal centroid errors do not include per-exposure WCS errors, which for
+Gaia-tied solutions are typically several mas and dominate for bright
+stars. Set ``astrometric_floor_mas`` to add a per-visit error in quadrature
+to the east and north centroid errors:
+
+.. code-block:: python
+
+    sources, measurements = forced(files, fitpm=True, astrometric_floor_mas=8.,
+                                   astrometry_clip=5.)
+
+``astrometry_clip`` rejects visits whose two-dimensional distance from the
+fitted track exceeds that many sigma, for example cosmic rays, blends, or
+an exposure with a bad WCS. The distances are scaled by their median
+relative to a χ² with two degrees of freedom when that exceeds one, so
+underestimated covariances do not cause good visits to be rejected.
+Rejected visits are re-tested on each iteration and in later sweeps. The
+measurement column ``astrom_used`` marks the visits kept, and
+``astrom_nclip`` counts those rejected per source. Both options are off by
+default.
 
 The fitter builds a master source list from the companion catalogs by
 default. Pass an Astropy table or a table filename with ``mastertab=`` to

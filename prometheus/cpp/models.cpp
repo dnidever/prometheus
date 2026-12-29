@@ -2827,7 +2827,7 @@ bool forced_centroid_step(
     DoubleArray& parameters, double old_amp, double xc, double yc, double radius,
     int osamp, Parse parse, Evaluate evaluate, const BilinearPsf* lookup,
     double& amplitude, double& dx, double& dy, double& variance_factor,
-    std::array<double, 3>& centroid_covariance) {
+    std::array<double, 3>& centroid_covariance, bool raw = false) {
     const LocalVector initial{old_amp > 0 ? old_amp : 1.0, xc, yc, 0};
     const double norm = 1.0 / (osamp * osamp);
     const auto visit = [&](const LocalVector& trial, int derivatives, auto consume) {
@@ -2867,18 +2867,42 @@ bool forced_centroid_step(
         start_cost += residual * residual * w;
         for (int a = 0; a < 4; ++a) {
             const double weighted = jac[a] * w;
-            rhs[a] += weighted * residual * w;
+            rhs[a] += weighted * residual;
             for (int b = 0; b <= a; ++b) {
                 covariance_normal[a][b] += weighted * jac[b];
-                weighted_normal[a][b] += weighted * jac[b] * w;
             }
         }
     });
-    // The existing QR path scales both the Jacobian and residual by w.
-    // Its uncertainty calculation uses a separate, singly weighted Hessian.
+    // Inverse-variance weighted Gauss-Newton step: (J^T W J) step = J^T W r.
+    // The same normal matrix gives the parameter covariance.
+    weighted_normal = covariance_normal;
     if (!solve_star_step(weighted_normal, rhs, 4, step) ||
         !solve_star_step(covariance_normal, LocalVector{1, 0, 0, 0}, 4, inverse_column)) {
         return false;
+    }
+    const auto centroid_errors = [&]() {
+        LocalVector inverse_x{}, inverse_y{};
+        if (solve_star_step(covariance_normal, LocalVector{0, 1, 0, 0}, 4, inverse_x) &&
+            solve_star_step(covariance_normal, LocalVector{0, 0, 1, 0}, 4, inverse_y)) {
+            centroid_covariance = {inverse_x[1], (inverse_x[2] + inverse_y[1]) / 2, inverse_y[2]};
+        }
+    };
+    if (raw) {
+        // Source-level step control: report the full Gauss-Newton centroid
+        // step and leave limiting and acceptance to the caller, which combines
+        // every exposure's step before deciding. Only a runaway guard of the
+        // fitting box size is applied here. The caller refits the amplitude
+        // at the fixed position.
+        if (!std::isfinite(start_cost) || !std::isfinite(step[1]) || !std::isfinite(step[2])) {
+            return false;
+        }
+        const double guard = std::max<double>(fit.x1 - fit.x0, fit.y1 - fit.y0);
+        amplitude = initial[0];
+        dx = std::clamp(step[1], -guard, guard);
+        dy = std::clamp(step[2], -guard, guard);
+        variance_factor = inverse_column[0];
+        centroid_errors();
+        return true;
     }
     const auto trial_cost = [&](double fraction) {
         auto trial = initial;
@@ -2925,15 +2949,11 @@ bool forced_centroid_step(
     dx = fitted[1] - xc;
     dy = fitted[2] - yc;
     variance_factor = inverse_column[0];
-    LocalVector inverse_x{}, inverse_y{};
-    if (solve_star_step(covariance_normal, LocalVector{0, 1, 0, 0}, 4, inverse_x) &&
-        solve_star_step(covariance_normal, LocalVector{0, 0, 1, 0}, 4, inverse_y)) {
-        centroid_covariance = {inverse_x[1], (inverse_x[2] + inverse_y[1]) / 2, inverse_y[2]};
-    }
+    centroid_errors();
     return true;
 }
 
-template <typename Real, bool Recenter = false>
+template <typename Real, bool Recenter = false, bool Raw = false>
 py::object forced_amplitudes(
     const py::array_t<Real, py::array::c_style | py::array::forcecast>& image,
     const DoubleArray& weights, const DoubleArray& x, const DoubleArray& y,
@@ -2941,7 +2961,21 @@ py::object forced_amplitudes(
     int psf_type, const DoubleArray& shape, double radius, int osamp,
     const DoubleArray& lookup_data, py::ssize_t lookup_image_ny, py::ssize_t lookup_image_nx,
     double lookup_radius, const DoubleArray& old_positions, const DoubleArray& lookup_fine,
-    double core_full, double core_outer) {
+    double core_full, double core_outer, const DoubleArray& reference_x,
+    const DoubleArray& reference_y) {
+    // Raw steps also report two chi-squares over one fitting box centred on
+    // each source's reference (last accepted) position, both in this
+    // residual image: column 9 with the source at its trial position and
+    // column 10 with it at the reference position (amplitude refit at each).
+    // Their difference judges the step with the same pixels and the same
+    // neighbour models. Without references both use the star's own box and
+    // position.
+    const bool referenced = Raw && reference_x.size() > 0;
+    if (referenced && (reference_x.ndim() != 1 || reference_y.ndim() != 1 ||
+                       reference_x.size() != x.size() || reference_y.size() != x.size())) {
+        throw py::value_error("Forced reference positions must match the source positions");
+    }
+    constexpr py::ssize_t ncol = Raw ? 11 : (Recenter ? 9 : 4);
     if (image.ndim() != 2 || weights.ndim() != 2 ||
         weights.shape(0) != image.shape(0) || weights.shape(1) != image.shape(1) ||
         x.ndim() != 1 || y.ndim() != 1 || amplitude.ndim() != 1 || stars.ndim() != 1 ||
@@ -2961,7 +2995,7 @@ py::object forced_amplitudes(
     }
     // Keep the original image intact if any source needs the Python fallback.
     py::array_t<Real> residual({ny, nx}, image.data());
-    DoubleArray result({stars.size(), Recenter ? py::ssize_t{9} : py::ssize_t{4}});
+    DoubleArray result({stars.size(), ncol});
     auto out = result.mutable_unchecked<2>();
     auto* data = residual.mutable_data();
     const auto* weight = weights.data();
@@ -3030,7 +3064,7 @@ py::object forced_amplitudes(
         }
         const double xc = x.data()[star], yc = y.data()[star], old_amp = amplitude.data()[star];
         if (!inside(xc, yc) && relocate) {
-            for (int k = 0; k < (Recenter ? 9 : 4); ++k) {
+            for (py::ssize_t k = 0; k < ncol; ++k) {
                 out(i, k) = 0.0;
             }
             continue;
@@ -3075,46 +3109,158 @@ py::object forced_amplitudes(
         double fitted = 0, dx = 0, dy = 0, variance_factor = 0;
         std::array<double, 3> centroid_covariance{};
         if constexpr (Recenter) {
+            // Raw steps linearize at the best amplitude for the catalog
+            // position: the centroid step scales with the amplitude it is
+            // linearized at, and there is no line search to correct it.
+            double linearize_amp = old_amp;
+            if constexpr (Raw) {
+                double dot = 0, norm2 = 0;
+                fit_values([&](double model, double pixel, double wt) {
+                    dot += wt * model * pixel;
+                    norm2 += wt * model * model;
+                });
+                if (!std::isfinite(dot)) {
+                    return py::none();
+                }
+                linearize_amp = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
+            }
             const auto solve = [&](auto parse, auto evaluate) {
                 return forced_centroid_step(fit, nx, data, weight, parameters,
-                                            old_amp, xc, yc, radius, osamp, parse, evaluate, lookup,
-                                            fitted, dx, dy, variance_factor, centroid_covariance);
+                                            linearize_amp, xc, yc, radius, osamp, parse, evaluate, lookup,
+                                            fitted, dx, dy, variance_factor, centroid_covariance,
+                                            Raw);
             };
             bool solved = false;
             visit_psf(psf_type, [&](auto parse, auto evaluate) { solved = solve(parse, evaluate); });
             if (!solved) {
-                return py::none();
+                // Degenerate centroid system (for example no positive flux
+                // in the box): fit the amplitude at the fixed position, take
+                // no centroid step and report an undefined centroid
+                // covariance, so this visit carries no astrometric weight.
+                // Giving up here would send the whole exposure to Python.
+                double dot = 0, norm2 = 0;
+                fit_values([&](double model, double pixel, double wt) {
+                    dot += wt * model * pixel;
+                    norm2 += wt * model * model;
+                });
+                if (!std::isfinite(dot)) {
+                    return py::none();
+                }
+                fitted = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
+                dx = dy = 0.0;
+                variance_factor = norm2 > 0 ? 1.0 / norm2 : 0.0;
+                const double nan = std::numeric_limits<double>::quiet_NaN();
+                centroid_covariance = {nan, nan, nan};
+            }
+            if constexpr (Raw) {
+                // The residual keeps the model at the catalog position, so
+                // fit the amplitude there (inverse-variance weighted).
+                double dot = 0, norm2 = 0;
+                fit_values([&](double model, double pixel, double wt) {
+                    dot += wt * model * pixel;
+                    norm2 += wt * model * model;
+                });
+                if (!std::isfinite(dot)) {
+                    return py::none();
+                }
+                fitted = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
             }
         } else {
-            // The fixed-position NNLS problem has one unweighted column.
+            // The fixed-position NNLS problem has one inverse-variance-weighted
+            // column, so masked (zero-weight) pixels do not enter the flux.
             double dot = 0, norm2 = 0;
-            fit_values([&](double model, double pixel, double) {
-                dot += model * pixel;
-                norm2 += model * model;
+            fit_values([&](double model, double pixel, double wt) {
+                dot += wt * model * pixel;
+                norm2 += wt * model * model;
             });
-            if (!(norm2 > 0) || !std::isfinite(dot)) {
+            if (!std::isfinite(dot)) {
                 return py::none();
             }
-            fitted = std::max(dot / norm2, 0.0);
+            // A source whose fit pixels are all masked gets no measurement.
+            fitted = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
         }
         double chisq = 0.0, hessian = 0.0;
+        py::ssize_t usable = 0;
         fit_values([&](double model, double pixel, double wt) {
             const double error = pixel - fitted * model;
             chisq += wt * error * error;
             hessian += wt * model * model;
+            usable += wt > 0;
         });
-        if (!(hessian > 0) || !std::isfinite(chisq)) {
+        if (!std::isfinite(chisq)) {
             return py::none();
         }
+        if (!(hessian > 0)) {
+            // No weighted pixels: record an empty measurement (npix = 0).
+            for (py::ssize_t k = 0; k < ncol; ++k) {
+                out(i, k) = 0.0;
+            }
+            continue;
+        }
+        // Degrees of freedom count only pixels that carry weight.
+        const double dof = std::max<double>(usable - (Recenter ? 4 : 1), 1);
         out(i, 0) = fitted;
-        out(i, 1) = Recenter ? std::sqrt(chisq / (npix - 4) * variance_factor)
-                            : std::sqrt(chisq / (npix - 1) / hessian);
-        out(i, 2) = chisq / npix;
-        out(i, 3) = npix;
+        // Raw steps refit the amplitude at the fixed position, so its error
+        // is the fixed-position one.
+        out(i, 1) = (Recenter && !Raw) ? std::sqrt(chisq / dof * variance_factor)
+                            : std::sqrt(chisq / dof / hessian);
+        out(i, 2) = usable > 0 ? chisq / usable : 0.0;
+        out(i, 3) = usable;
         if constexpr (Recenter) {
             out(i, 4) = dx;
             out(i, 5) = dy;
             std::copy(centroid_covariance.begin(), centroid_covariance.end(), &out(i, 6));
+        }
+        if constexpr (Raw) {
+            double rx = referenced ? reference_x.data()[star] : xc;
+            double ry = referenced ? reference_y.data()[star] : yc;
+            if (!std::isfinite(rx) || !std::isfinite(ry) || !inside(rx, ry)) {
+                rx = xc;
+                ry = yc;
+            }
+            const auto box = forced_box(rx, ry, fit_radius, nx, ny);
+            const auto trial_model = [&](py::ssize_t ix, py::ssize_t iy) {
+                return iy >= footprint.y0 && iy < footprint.y1 && ix >= footprint.x0 && ix < footprint.x1
+                    ? unit[(iy - footprint.y0) * width + ix - footprint.x0] : 0.0;
+            };
+            // Profile chi-square over the reference box for a unit model.
+            const auto box_chisq = [&](auto model_at) {
+                double dot = 0, norm2 = 0;
+                for (auto iy = box.y0; iy < box.y1; ++iy) {
+                    for (auto ix = box.x0; ix < box.x1; ++ix) {
+                        const auto pixel = iy * nx + ix;
+                        const double model = model_at(ix, iy);
+                        dot += weight[pixel] * model * data[pixel];
+                        norm2 += weight[pixel] * model * model;
+                    }
+                }
+                const double a = norm2 > 0 ? std::max(dot / norm2, 0.0) : 0.0;
+                double total = 0;
+                for (auto iy = box.y0; iy < box.y1; ++iy) {
+                    for (auto ix = box.x0; ix < box.x1; ++ix) {
+                        const auto pixel = iy * nx + ix;
+                        const double error = data[pixel] - a * model_at(ix, iy);
+                        total += weight[pixel] * error * error;
+                    }
+                }
+                return std::isfinite(total) ? total : std::numeric_limits<double>::quiet_NaN();
+            };
+            out(i, 9) = box_chisq(trial_model);
+            if (rx == xc && ry == yc) {
+                out(i, 10) = out(i, 9);
+            } else {
+                const auto ref_footprint = forced_box(rx, ry, radius, nx, ny);
+                const auto ref_width = ref_footprint.x1 - ref_footprint.x0;
+                std::vector<double> ref_unit(ref_width * (ref_footprint.y1 - ref_footprint.y0));
+                sample_footprint(rx, ry, ref_footprint, [&](auto ix, auto iy, double value) {
+                    ref_unit[(iy - ref_footprint.y0) * ref_width + ix - ref_footprint.x0] = value;
+                });
+                out(i, 10) = box_chisq([&](py::ssize_t ix, py::ssize_t iy) {
+                    return iy >= ref_footprint.y0 && iy < ref_footprint.y1 &&
+                           ix >= ref_footprint.x0 && ix < ref_footprint.x1
+                        ? ref_unit[(iy - ref_footprint.y0) * ref_width + ix - ref_footprint.x0] : 0.0;
+                });
+            }
         }
         // The outer astrometry loop consumes dx/dy. This residual still
         // substitutes the new amplitude at the catalog coordinates.
@@ -3391,12 +3537,15 @@ PYBIND11_MODULE(_models_cpp, module) {
                    py::arg("lookup_data") = DoubleArray(0), py::arg("lookup_image_ny") = 0,
                    py::arg("lookup_image_nx") = 0, py::arg("lookup_radius") = 0.,
                    py::arg("old_positions") = DoubleArray(0), py::arg("lookup_fine") = DoubleArray(0),
-                   py::arg("core_full") = 0., py::arg("core_outer") = 0.);
+                   py::arg("core_full") = 0., py::arg("core_outer") = 0.,
+                   py::arg("reference_x") = DoubleArray(0), py::arg("reference_y") = DoubleArray(0));
     };
     bind_forced("forced_amplitudes_f32", &forced_amplitudes<float>);
     bind_forced("forced_amplitudes_f64", &forced_amplitudes<double>);
     bind_forced("forced_recenter_f32", &forced_amplitudes<float, true>);
     bind_forced("forced_recenter_f64", &forced_amplitudes<double, true>);
+    bind_forced("forced_recenter_raw_f32", &forced_amplitudes<float, true, true>);
+    bind_forced("forced_recenter_raw_f64", &forced_amplitudes<double, true, true>);
     module.attr("forced_bilinear_lookup") = true;
     module.doc() = "Native analytic model kernels for Prometheus";
     module.def(

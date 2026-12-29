@@ -2892,10 +2892,22 @@ class PSFBase:
 
         f0 = obj_func(start_point,m=m)
         # Do our own line search with three points and a quadratic fit.
-        f1 = obj_func(start_point+0.5*search_gradient)
-        f2 = obj_func(start_point+search_gradient)
+        # Trial points may leave the model's valid domain (for example a
+        # Moffat beta <= 1); halve the search vector until both are valid.
+        def trial(scale):
+            try:
+                return obj_func(start_point+scale*search_gradient)
+            except ValueError:
+                return np.inf
+        scale = 1.0
+        f1, f2 = trial(0.5), trial(1.0)
+        while not (np.isfinite(f1) and np.isfinite(f2)) and scale > 1/64:
+            scale *= 0.5
+            f1, f2 = trial(0.5*scale), trial(scale)
+        if not (np.isfinite(f1) and np.isfinite(f2)):
+            return 0.0, np.zeros_like(search_gradient)
+        search_gradient = scale*search_gradient
         alpha = utils.quadratic_bisector(np.array([0.0,0.5,1.0]),np.array([f0,f1,f2]))
-        #print('models alpha=',alpha)
         if ~np.isfinite(alpha):
             alpha = 1.0
         alpha = np.minimum(np.maximum(alpha,0.0),1.0)  # 0<alpha<1

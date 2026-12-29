@@ -102,3 +102,41 @@ def test_native_forced_relocation_restores_models_leaving_exposure():
     np.testing.assert_allclose(out["amp"], [0., 55., 37.], atol=1e-11)
     np.testing.assert_allclose(residual.data, 0., atol=1e-11)
     assert out["npix"][0] == 0
+
+
+@pytest.mark.parametrize("recenter", [False, True])
+def test_forced_native_skips_off_image_star(monkeypatch, recenter):
+    """A star off the image no longer sends the whole exposure to Python."""
+    kernel_name = ("forced_recenter" if recenter else "forced_amplitudes") + "_f64"
+    kernel = getattr(forced, kernel_name)
+    if kernel is None:
+        pytest.skip("C++ forced photometry is unavailable")
+    psf = models.PSFGaussian([1.2, 1.4, 0.2], npix=15)
+    y, x = np.mgrid[:28, :28]
+    cat = Table({
+        "x": [8.2, 17.1, 40.0], "y": [9.1, 15.4, 12.0],
+        "amp": [0., 0., 0.], "sky": np.zeros(3), "converged": [False, False, False],
+        "amp_error": np.zeros(3), "dx": np.zeros(3), "dy": np.zeros(3),
+        "chisq": np.zeros(3), "npix": np.zeros(3, int),
+        "cov_xx": np.full(3, np.nan), "cov_xy": np.full(3, np.nan), "cov_yy": np.full(3, np.nan),
+    })
+    data = sum(psf(x, y, [a, s["x"], s["y"]]) for s, a in zip(cat[:2], (80., 45.)))
+    error = np.full(data.shape, 0.5)
+    native_image = CCDData(data.copy(), error=error)
+    reference_image = CCDData(data.copy(), error=error)
+    _ = native_image.sky, reference_image.sky
+    calls = []
+
+    def checked_kernel(*args):
+        result = kernel(*args)
+        calls.append(result is not None)
+        return result
+
+    monkeypatch.setattr(forced, kernel_name, checked_kernel)
+    actual, _ = forced.solve(psf, native_image, cat, fitradius=3.3, recenter=recenter)
+    assert calls == [True]
+    monkeypatch.setattr(forced, kernel_name, None)
+    expected, _ = forced.solve(psf, reference_image, cat[:2], fitradius=3.3, recenter=recenter)
+    np.testing.assert_allclose(actual["amp"][:2], expected["amp"], rtol=1e-9)
+    assert actual["amp"][2] == 0 and actual["npix"][2] == 0
+

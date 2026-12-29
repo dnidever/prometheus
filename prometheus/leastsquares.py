@@ -9,6 +9,7 @@ __version__ = '20210908'  # yyyymmdd
 
 
 import sys
+import warnings
 import numpy as np
 import scipy
 
@@ -39,9 +40,13 @@ def inverse(a):
         a[badpar,badpar] = 1e10
     try:
         ainv = np.linalg.inv(a)
-    except:
-        print('inverse problem')
-        import pdb; pdb.set_trace()
+    except np.linalg.LinAlgError:
+        # Exactly singular (e.g. degenerate centroid columns or duplicated
+        # sources). Use the Moore-Penrose pseudo-inverse, which zeroes the
+        # unconstrained directions, instead of stopping the run.
+        warnings.warn('Singular matrix in leastsquares.inverse; using the pseudo-inverse',
+                      RuntimeWarning, stacklevel=2)
+        ainv = np.linalg.pinv(a)
     # Fix values
     a[badpar,badpar] = 0  # put values back
     ainv[badpar,badpar] = 0
@@ -214,7 +219,7 @@ def lsq_solve(xdata,data,jac,initpar,error=None,method='qr',model=None,
         maxpercdiff = np.max(percdiff)
                 
         if verbose:
-            print('N = '+str(ount))
+            print('N = '+str(count))
             print('bestpars = '+str(bestpar))
             print('dbeta = '+str(dbeta))
                 
@@ -237,9 +242,19 @@ def lsq_solve(xdata,data,jac,initpar,error=None,method='qr',model=None,
     
 
 def jac_solve(jac,resid,method=None,weight=None):
-    """ Thin wrapper for the various jacobian solver method."""
+    """ Thin wrapper for the various jacobian solver method.
+
+    ``weight`` is the inverse variance (1/sigma**2) of each pixel, as for
+    jac_covariance(). The low-level *_jac_solve functions take row scale
+    factors, so they are given sqrt(weight): the step then minimizes
+    sum(weight * resid**2), the chi-square whose Hessian jac_covariance()
+    inverts. (Earlier versions used the inverse variance itself as the row
+    scale, weighting pixels by 1/sigma**4.)
+    """
 
     npix,npars = jac.shape
+    if weight is not None:
+        weight = np.sqrt(np.maximum(np.asarray(weight, dtype=float), 0))
 
     #if npars==3:
     #    import pdb; pdb.set_trace()
@@ -427,7 +442,7 @@ def kkt_jac_solve(jac,resid,weight=None,maxiter=None):
         b = np.dot(wjac.T,resid*weight)        
 
     # Use KKT method
-    x = scipy.optimize.nnls(A,b,maxiter=maxiter)
+    x, _ = scipy.optimize.nnls(A,b,maxiter=maxiter)
 
     return x
 

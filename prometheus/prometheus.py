@@ -64,10 +64,21 @@ def _automatic_pixel_integration(image, stars, detection_fwhm, npix):
 
 
 # run PSF fitting on an image
+def _residual_detection_error(error, model, fraction):
+    """Pixel errors for detecting on a model-subtracted image.
+
+    The residual under a subtracted star is uncertain by a fraction of the
+    model (PSF mismatch), so that term is added in quadrature. Without it the
+    next detection pass picks up rings of false sources around bright stars.
+    """
+    error = np.asarray(error, dtype=float)
+    return np.sqrt(error**2 + (fraction * np.abs(np.asarray(model, dtype=float)))**2)
+
+
 def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
-        timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,
+        timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,detresid_noise=0.1,
         detfwhm=3.0,det_filtered_noise=False,psf_detection="psf",fitmethod="sequential",
         lookup_korder=1,lookup_core=None):
     """
@@ -82,11 +93,23 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
       "penny", "gausspow", "sersic", "empirical", and "auto". Automatic
       selection compares Gaussian, Moffat, and Penny. Default is "gaussian".
     detmethod : string, optional
-      Detection method. The options are "sep", "native", "dao" and "iraf".
-      "native" also selects native background and aperture measurements for
-      the detection images. Default is "native".
+      Detection method. The options are "sep", "native", "peaks", "dao" and
+      "iraf". "native" also selects native background and aperture
+      measurements for the detection images. "peaks" uses the same
+      background and apertures but detects local maxima of a matched-filter
+      S/N map, which keeps blended stars apart in crowded fields; its
+      threshold is the matched-filter S/N (ndetsigma of 3-5 is typical).
+      Default is "native".
     native_deblend : bool, optional
        Split touching sources when using the native detector. Default is False.
+    detresid_noise : float, optional
+       PSF-model error as a fraction of the subtracted model, added in
+       quadrature to the pixel errors of the residual image used by later
+       detection iterations (iterdet>0). It stops PSF-mismatch residuals around
+       bright stars from being detected as rings of faint sources.
+       Default is 0.1 (chosen on DECam LMC data: removes the excess of
+       detections around G 15-18 stars without losing real neighbours). Use 0
+       for the old behaviour.
     iterdet : boolean, optional
       Number of iterations to use for detection.  Default is iterdet=0, meaning
        detection is only performed once.
@@ -101,7 +124,7 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
     psf_detection : {None, "psf", "gaussian"}, optional
       Bootstrap the PSF from an initial detection pass at at least 3 sigma
       and detect again on the original image using the learned PSF or a
-      Gaussian of the same FWHM. Available with native detection.
+      Gaussian of the same FWHM. Available with native and peaks detection.
       Default is "psf" for native detection. Set to None to use a single
       detection pass before fitting. Other detectors use one pass.
     snrthresh : float, optional
@@ -199,7 +222,7 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
     sep_detection = str(detmethod).lower() == 'sep'
     if psf_detection not in (None, "psf", "gaussian"):
         raise ValueError('psf_detection must be None, "psf", or "gaussian"')
-    if str(detmethod).lower() != "native":
+    if str(detmethod).lower() not in ("native", "peaks"):
         psf_detection = None
     fitmethod = str(fitmethod).lower()
     if fitmethod == "group":
@@ -285,7 +308,14 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
                         print(f'Automatic pixel integration {decision} ({source} FWHM {width:.2f} px)')
                 else:
                     integrate = bool(binned)
-                initpsf = models.psfmodel(seed_name, [fwhm/2.35, 0.9*fwhm/2.35, 0.0],
+                seed_pars = [fwhm/2.35, 0.9*fwhm/2.35, 0.0]
+                if seed_name.lower() == 'moffat':
+                    # Moffat alpha for the measured FWHM at beta=2.5 (FWHM/2.35
+                    # is a Gaussian sigma and would start the fit 3x too narrow).
+                    beta = 2.5
+                    scale = np.sqrt(2 * np.log(2) / np.expm1(np.log(2) / beta))
+                    seed_pars = [seed_pars[0]*scale, seed_pars[1]*scale, 0.0, beta]
+                initpsf = models.psfmodel(seed_name, seed_pars,
                                          binned=integrate, npix=npsfpix)
             else:
                 initpsf = models.psfmodel(psfname,npix=npsfpix,imshape=image.shape,order=lorder,
@@ -349,6 +379,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         if iterdet>0:
             residim = image.copy()
             residim.data -= model.data
+            if detresid_noise:
+                residim._error = _residual_detection_error(image.error, model.data, detresid_noise)
             
         # Combine aperture and PSF columns
         outobj = allobjects.copy()
