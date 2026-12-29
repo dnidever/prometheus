@@ -1287,14 +1287,42 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                   raw_steps=False, reference=None, fitradius_fwhm=0.5):
     """Update one residual image and record independent centroid corrections.
 
-    ``selected`` is the boolean mask of this exposure's measurement rows
-    being fitted, or None for all of them. With raw_steps, the native kernel
-    reports full Gauss-Newton centroid steps with no per-exposure line
-    search or step limit (source-level step control); the Python fallback,
-    used only when the native kernel is unavailable, still limits its steps.
-    ``reference`` (raw_steps only) holds the same sources at their last
-    accepted tracks; the kernel then reports each visit's chi-square at the
-    trial and at the reference position for the step acceptance test.
+    Parameters
+    ----------
+    info : dict
+        Per-exposure information (PSF, WCS, epoch, projection, ...).
+    store : _ExposureStore
+        Holds the residual images.
+    index : int
+        Index of this exposure.
+    objects : astropy.table.Table
+        Sources measured in this exposure, at their current tracks.
+    measurements : astropy.table.Table
+        This exposure's measurement rows, updated in place. If it has
+        ``dcr_east``/``dcr_north`` columns, each model is placed at the
+        refracted position.
+    refepoch : astropy.time.Time
+        Reference epoch of the tracks.
+    recenter : bool
+        Fit centroid corrections as well as fluxes.
+    projection_mode, projection_tolerance
+        How sky positions are projected to pixels (see `forced`).
+    weighting : str
+        Astrometric weighting scheme (see `forced`).
+    selected : numpy.ndarray of bool, optional
+        Which of this exposure's measurement rows are being fitted; None
+        for all of them.
+    raw_steps : bool, optional
+        If True, the native kernel reports full Gauss-Newton centroid steps
+        with no per-exposure line search or step limit (source-level step
+        control). The Python fallback, used only when the native kernel is
+        unavailable, still limits its steps.
+    reference : astropy.table.Table, optional
+        With ``raw_steps`` only: the same sources at their last accepted
+        tracks. The kernel then reports each visit's chi-square at the trial
+        and at the reference position for the step acceptance test.
+    fitradius_fwhm : float, optional
+        Fitting radius in units of the PSF FWHM (default 0.5).
     """
     if not len(measurements):
         return
@@ -1527,7 +1555,30 @@ def _position_sigma(objtab, span):
 
 
 def _setup_dcr(correction, objects, measurements, iminfo):
-    """Store each visit's refraction shift (mas) in 'dcr_east'/'dcr_north'."""
+    """Compute and store each visit's DCR shift before the fit starts.
+
+    Parameters
+    ----------
+    correction : dict
+        The ``dcr`` option of `forced`; see `prometheus.dcr.visit_shifts`
+        for its keys. ``'ccds'`` (one label per exposure) may be given;
+        otherwise it is taken from the DETPOS or CCDNUM header keyword
+        when ``'ccd_terms'`` is set.
+    objects : astropy.table.Table
+        Master source table, with ``cenra0`` and ``cendec0`` columns. It
+        gets a ``dcr_color`` column and ``dcr_*`` metadata recording what
+        was applied (FITS-safe: dicts are stored as their repr).
+    measurements : astropy.table.Table
+        Visit table with ``objindex``, ``imindex`` and ``jd``. It gets the
+        columns ``dcr_east`` and ``dcr_north`` (mas).
+    iminfo : list of dict
+        Per-exposure information, with ``'filter'`` and ``'header'``.
+
+    Raises
+    ------
+    ValueError
+        If ``correction['color']`` does not have one value per source.
+    """
     from . import dcr as _dcr
     color = np.asarray(correction['color'], dtype=float)
     if color.shape != (len(objects),):
@@ -1629,7 +1680,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     for every source.
 
     fitradius_fwhm sets each exposure's fitting radius in units of its PSF
-    FWHM (default 0.5).
+    FWHM (default 0.5; the single-image fit uses 1.0).
 
     dcr, if given, corrects differential chromatic refraction (and any
     per-exposure translation) during the fit: a dict with 'k1', 'color'

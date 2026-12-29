@@ -16,9 +16,9 @@ Status (2026-12-26, branch `review-v2.2.6`):
 - **Per-CCD colour terms in `fit_dcr`:** `ccds=` fits one constant colour vector per (band, CCD); the terms are relative. `fixed_ccd_terms=` removes known terms instead.
   - On simulations, leaving the terms out biases k1 by about 10σ (g 51.9 against 50, r 13.4 against 12; rchisq 1.7). Fitting or fixing them recovers k1 with rchisq 0.99.
   - These terms are mostly radial in the focal plane and agree between the two pointing halves. Mapping them in finer detail across the focal plane would be a separate instrument project, for example with NSC DR3.
-- **Applied inside `forced()`** (2026-12-29, branch `dcr-forced`): `forced(..., dcr=dict(k1=..., color=..., c0=..., [k2, ccd_terms, ccds, translations, site, hour_angle]))`. Hooks 2–3 of §5: models are placed at the refracted position and the shift is removed before the track fit; per-visit shifts in `dcr_east`/`dcr_north`, helper `dcr.visit_shifts`. Test: injected DCR with no motion, colour slope of the fitted motions 0.81/−0.66 → 0.02/−0.06 mas/yr per mag.
-- **Checked on real forced outputs** (LMC brick work3, 100 tiles, r band): k1 = −9.12 (tile scatter 0.49), the same as the Gaia-residual value. Removing it post hoc changes the held-out Gaia pmRA colour slope from −0.71 to −0.23 mas/yr per mag, against −0.40 predicted from the drift of the visits' hour angles over the years.
-- **Not done:** colour errors in the visit covariances; colours from Prometheus g−i instead of Gaia.
+- **Applied inside `forced()`** (2026-12-29, branch `dcr-forced`): `forced(..., dcr=dict(k1=..., color=..., c0=..., [k2, ccd_terms, ccds, translations, site, hour_angle]))`. Hooks 2–3 of §5: models are placed at the refracted position and the shift is removed before the track fit; per-visit shifts in `dcr_east`/`dcr_north`, helper `dcr.visit_shifts`. Test: injected DCR with no motion, color slope of the fitted motions 0.81/−0.66 → 0.02/−0.06 mas/yr per mag.
+- **Checked on real forced outputs** (LMC brick work3, 100 tiles, r band): k1 = −9.12 (tile scatter 0.49), the same as the Gaia-residual value. Removing it post hoc changes the held-out Gaia pmRA color slope from −0.71 to −0.23 mas/yr per mag, against −0.40 predicted from the drift of the visits' hour angles over the years.
+- **Not done:** color errors in the visit covariances; colors from Prometheus g−i instead of Gaia.
 
 ## 1. Why it matters
 
