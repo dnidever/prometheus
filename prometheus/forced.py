@@ -1284,7 +1284,7 @@ class _ExposureStore:
 
 def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                   projection_mode, projection_tolerance, weighting, selected=None,
-                  raw_steps=False, reference=None):
+                  raw_steps=False, reference=None, fitradius_fwhm=0.5):
     """Update one residual image and record independent centroid corrections.
 
     ``selected`` is the boolean mask of this exposure's measurement rows
@@ -1319,7 +1319,7 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         # Cache the fitting radius per exposure. Empirical FWHM requires evaluating
         # the PSF stamp and tracing its half-maximum contour.
         if 'fitradius' not in info:
-            info['fitradius'] = 0.5 * psf.fwhm()
+            info['fitradius'] = fitradius_fwhm * psf.fwhm()
         fitradius = info['fitradius']
         references = None
         if raw_steps and recenter and reference is not None:
@@ -1561,7 +1561,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            astrometry_weighting='centroid', master_method='catalog', master_options=None,
            freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None,
            relative_tolerance=None, step_control='visit', step_limit_mas=None,
-           position_prior_mas=None, min_astrometric_snr=None, dcr=None):
+           position_prior_mas=None, min_astrometric_snr=None, dcr=None,
+           fitradius_fwhm=0.5):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1626,6 +1627,9 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     position with no proper motion, get astrom_flag 3 and NaN astrometric
     errors, and only their fluxes are fitted. 'astrom_snr' records the S/N
     for every source.
+
+    fitradius_fwhm sets each exposure's fitting radius in units of its PSF
+    FWHM (default 0.5).
 
     dcr, if given, corrects differential chromatic refraction (and any
     per-exposure translation) during the fit: a dict with 'k1', 'color'
@@ -1756,7 +1760,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                               weighting=astrometry_weighting,
                               selected=selected, raw_steps=source_steps,
                               reference=None if reference is None
-                              else reference[fitted['objindex']])
+                              else reference[fitted['objindex']],
+                              fitradius_fwhm=fitradius_fwhm)
                 if selected is not None:
                     rows[selected] = fitted
             if final:
@@ -1850,6 +1855,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     objects.meta['min_astrometric_snr'] = min_astrometric_snr
     objects.meta['sweep_log'] = sweep_log
     objects.meta['projection_mode'] = projection_mode
+    objects.meta['fitradius_fwhm'] = float(fitradius_fwhm)
     objects.meta['projection_exposures'] = sum(info.get('projection') is not None for info in iminfo)
     objects.meta.update(residual_ram_bytes=store.ram_bytes,
                         residual_disk_bytes=store.disk_bytes,
