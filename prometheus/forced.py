@@ -208,7 +208,10 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
     iminfo : list
        List of information on the image files.
     mastertab : table
-       Master list of sources.
+       Master list of sources, with ``ra`` and ``dec`` (deg). Optional
+       ``pmra`` and ``pmdec`` columns (mas/yr, east and north) give each
+       source's starting proper motion; missing or non-finite values start
+       at zero.
 
     Returns
     -------
@@ -241,8 +244,11 @@ def initialize_catalogs(iminfo,mastertab,verbose=True):
     objtab['cendec0'] = objtab['dec'].copy()
     objtab['cenra'] = np.asarray(objtab['ra'], dtype=float)
     objtab['cendec'] = np.asarray(objtab['dec'], dtype=float)
-    objtab['cenpmra'] = 0.0
-    objtab['cenpmdec'] = 0.0
+    # Starting proper motions: from the master table if given, else zero.
+    for column, name in (('pmra', 'cenpmra'), ('pmdec', 'cenpmdec')):
+        start = (np.asarray(mastertab[column], dtype=float) if column in mastertab.colnames
+                 else np.zeros(nobj))
+        objtab[name] = np.where(np.isfinite(start), start, 0.0)
     objtab['nmeas'] = 0
     objtab['converged'] = False
     objtab['niter'] = 0
