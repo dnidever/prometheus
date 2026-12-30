@@ -937,10 +937,11 @@ def update_object(objtab, meastab, objindex, refepoch, fitpm=False,
         prior_offsets = np.column_stack((prior_east.mas, prior_north.mas))
     offsets = np.zeros((len(meastab), 2))
     offsets[valid] = np.column_stack((east.mas, north.mas))
-    if 'dcr_east' in meastab.colnames:
-        # Measured centroids sit at the refracted position; fit the true track.
-        offsets[valid] -= np.column_stack((meastab['dcr_east'][valid],
-                                           meastab['dcr_north'][valid]))
+    shift = _apparent_shift(meastab)
+    if shift is not None:
+        # Measured centroids sit at the apparent (refracted, magnitude-shifted)
+        # position; fit the true track.
+        offsets[valid] -= shift[valid]
     dates = np.asarray(meastab['jd'])
     years = (dates - refepoch.jd) / 365.25
     # Flux S/N approximates centroid precision for similar PSFs.
@@ -1305,8 +1306,8 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         Sources measured in this exposure, at their current tracks.
     measurements : astropy.table.Table
         This exposure's measurement rows, updated in place. If it has
-        ``dcr_east``/``dcr_north`` columns, each model is placed at the
-        refracted position.
+        shift columns (``dcr_east``/``dcr_north``, ``mag_east``/``mag_north``),
+        each model is placed at the shifted (apparent) position.
     refepoch : astropy.time.Time
         Reference epoch of the tracks.
     recenter : bool
@@ -1339,8 +1340,7 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         if projection is not None:
             # Affine projections are anchored per source; use the rows fitted.
             projection = projection.select(selected)
-        shift = (np.column_stack((measurements['dcr_east'], measurements['dcr_north']))
-                 if 'dcr_east' in measurements.colnames else None)
+        shift = _apparent_shift(measurements)
         ra, dec, x, y = compute_image_coordinates(
             objects, wcs, epoch, refepoch, projection=projection, shift=shift)
         if projection_mode != 'exact' and 'projection' not in info and selected is None:
@@ -1560,6 +1560,127 @@ def _position_sigma(objtab, span):
     return np.where(np.isfinite(sigma), sigma, 0.0)
 
 
+# Measurement columns (east, north; mas) holding known apparent shifts of each
+# visit's centroid from the source's true track. Their sum is applied.
+_SHIFT_COLUMNS = (('dcr_east', 'dcr_north'), ('mag_east', 'mag_north'))
+
+
+def _apparent_shift(meastab):
+    """Total known apparent shift of each visit's centroid.
+
+    Parameters
+    ----------
+    meastab : astropy.table.Table
+        Measurement table. Any of the column pairs in ``_SHIFT_COLUMNS``
+        (DCR, magnitude term) that are present are added.
+
+    Returns
+    -------
+    numpy.ndarray, shape (n, 2), or None
+        Shift (east, north) in mas, the apparent position minus the true
+        one; None when the table has none of the shift columns.
+    """
+    total = None
+    for east, north in _SHIFT_COLUMNS:
+        if east in meastab.colnames:
+            part = np.column_stack((np.asarray(meastab[east], dtype=float),
+                                    np.asarray(meastab[north], dtype=float)))
+            total = part if total is None else total + part
+    return total
+
+
+def magnitude_shifts(terms, objindex, imindex, nexp):
+    """Per-visit apparent shift from a magnitude-dependent astrometric term.
+
+    Parameters
+    ----------
+    terms : dict
+        The ``magterm`` option of `forced`, with keys:
+
+        ``'mag'`` : array_like of float
+            Magnitude of each master source, in the master catalog order.
+            NaN where unknown: such sources get only the offset.
+        ``'m0'`` : float
+            Reference magnitude, at which the slope term is zero.
+        ``'slopes'`` : array_like, shape (nexp, 2)
+            Per-exposure slope (east, north) in mas per magnitude: a source
+            one magnitude fainter than ``m0`` appears this far east and
+            north of its true position. NaN means no term.
+        ``'offsets'`` : array_like, shape (nexp, 2), optional
+            Per-exposure constant shift (east, north) in mas.
+    objindex : array_like of int, shape (n,)
+        Index of each visit's source in the master catalog.
+    imindex : array_like of int, shape (n,)
+        Index of each visit's exposure.
+    nexp : int
+        Number of exposures.
+
+    Returns
+    -------
+    numpy.ndarray, shape (n, 2)
+        Shift (east, north) in mas: the apparent position minus the true
+        one.
+
+    Raises
+    ------
+    ValueError
+        If ``m0`` is missing or ``slopes``/``offsets`` do not have shape
+        (nexp, 2).
+
+    Notes
+    -----
+    The shift of visit i is ``offsets[j] + slopes[j] * (mag[s] - m0)`` for
+    source s in exposure j. Calibrate the coefficients on reference stars
+    (for example Gaia stars that are not held out) from an uncorrected run.
+    """
+    if 'm0' not in terms:
+        raise ValueError('magterm needs a reference magnitude m0')
+    objindex = np.asarray(objindex, dtype=int)
+    imindex = np.asarray(imindex, dtype=int)
+    mag = np.asarray(terms['mag'], dtype=float)
+    slopes = np.asarray(terms['slopes'], dtype=float)
+    if slopes.shape != (nexp, 2):
+        raise ValueError('magterm slopes must have shape (number of exposures, 2)')
+    offsets = np.asarray(terms.get('offsets', np.zeros((nexp, 2))), dtype=float)
+    if offsets.shape != (nexp, 2):
+        raise ValueError('magterm offsets must have shape (number of exposures, 2)')
+    # Unknown magnitudes and missing coefficients contribute nothing.
+    dm = np.nan_to_num(mag[objindex] - float(terms['m0']))
+    return np.nan_to_num(offsets)[imindex] + np.nan_to_num(slopes)[imindex] * dm[:, None]
+
+
+def _setup_magterm(terms, objects, measurements, nexp):
+    """Compute and store each visit's magnitude-term shift before the fit.
+
+    Parameters
+    ----------
+    terms : dict
+        The ``magterm`` option of `forced`; see `magnitude_shifts`.
+    objects : astropy.table.Table
+        Master source table. It gets a ``magterm_mag`` column and
+        ``magterm_m0`` metadata.
+    measurements : astropy.table.Table
+        Visit table with ``objindex`` and ``imindex``. It gets the columns
+        ``mag_east`` and ``mag_north`` (mas).
+    nexp : int
+        Number of exposures.
+
+    Raises
+    ------
+    ValueError
+        If ``terms['mag']`` does not have one value per source, or the
+        coefficients have the wrong shape.
+    """
+    mag = np.asarray(terms['mag'], dtype=float)
+    if mag.shape != (len(objects),):
+        raise ValueError('magterm mag must have one value per master source')
+    shift = magnitude_shifts(terms, measurements['objindex'], measurements['imindex'], nexp)
+    measurements['mag_east'] = shift[:, 0]
+    measurements['mag_north'] = shift[:, 1]
+    objects['magterm_mag'] = mag
+    objects.meta['magterm_m0'] = float(terms['m0'])
+
+
 def _setup_dcr(correction, objects, measurements, iminfo):
     """Compute and store each visit's DCR shift before the fit starts.
 
@@ -1619,7 +1740,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None,
            relative_tolerance=None, step_control='visit', step_limit_mas=None,
            position_prior_mas=None, min_astrometric_snr=None, dcr=None,
-           fitradius_fwhm=0.5):
+           fitradius_fwhm=0.5, magterm=None):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1701,6 +1822,13 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     (refracted) centroids, which is what dcr.fit_dcr expects. Fit the
     coefficients first with dcr.fit_dcr on an uncorrected run.
 
+    magterm, if given, corrects a magnitude-dependent astrometric term in
+    the same way: a dict with 'mag' (one per master source, NaN for none),
+    'm0', 'slopes' (per exposure, east and north, mas per magnitude) and
+    optionally 'offsets' (per exposure, mas); see magnitude_shifts. The
+    shift applied is in the measurement columns 'mag_east' and
+    'mag_north' (mas). It adds to any DCR shift.
+
     objects.meta['sweep_log'] lists, for each sweep, how many active
     sources failed the position test, the flux test, or both, and (with
     step_control='source') how many moves were limited or rejected. The
@@ -1776,6 +1904,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     span = np.max(np.abs(dates - refepoch.jd)) / 365.25
     if dcr is not None:
         _setup_dcr(dcr, objects, measurements, iminfo)
+    if magterm is not None:
+        _setup_magterm(magterm, objects, measurements, len(iminfo))
 
     settled = False
     nobj = len(objects)

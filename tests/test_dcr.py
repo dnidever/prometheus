@@ -207,11 +207,13 @@ def test_naive_residual_fit_is_biased_but_joint_fit_is_not():
 
 
 def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.0,
-                  amp=None, pm=None):
+                  amp=None, pm=None, extra=None):
     """FITS exposures whose star positions carry injected DCR (one band).
 
     amp and pm, if given, set every star's PSF amplitude and proper motion
-    (mas/yr, east and north) instead of random values.
+    (mas/yr, east and north) instead of random values. extra, if given, is
+    a function ``extra(j, years, amps)`` returning an (nstar, 2) array of
+    further shifts (east, north; mas) for exposure j.
     """
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -247,6 +249,8 @@ def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.
         tan_z, zen = dcr.refraction_geometry(jd[j], truth.ra.deg, truth.dec.deg)
         shift = dcr.dcr_shift(color, tan_z, zen, k, c0=0.6) + trans[j]
         total = pm * years + shift
+        if extra is not None:
+            total = total + extra(j, years, amps)
         sky = truth.spherical_offsets_by(total[:, 0] * u.mas, total[:, 1] * u.mas)
         x, y = wcs.world_to_pixel(sky)
         psf = models.PSFGaussian([3.4, 3.5, 0.0], npix=25)
