@@ -16,7 +16,7 @@ from astropy.io import fits
 from astropy.table import Table,vstack
 import logging
 import time
-from . import detection, aperture, models, getpsf, allfit, utils
+from . import detection, aperture, models, getpsf, allfit, utils, saturated
 from .ccddata import CCDData
 from .sky import sepsky
 try:
@@ -75,12 +75,88 @@ def _residual_detection_error(error, model, fraction):
     return np.sqrt(error**2 + (fraction * np.abs(np.asarray(model, dtype=float)))**2)
 
 
+def _fit_all(psf, image, cat, method, fitradius, recenter, verbose, satwing):
+    """Fit all stars, fitting saturated stars to their wings separately.
+
+    Without saturated stars (no ``satstar`` column, or none set) this is
+    :func:`prometheus.allfit.fit`. Otherwise:
+
+    1. the saturated stars are fit to their unmasked wings, one at a time,
+       with radius rhole + satwing*FWHM (:func:`saturated.fit_saturated`);
+    2. the other stars are fit on the image minus that model;
+    3. the saturated stars are fit again on the image minus the other stars.
+
+    Parameters
+    ----------
+    psf : PSF object
+        Prometheus PSF model.
+    image : CCDData
+        Image to fit.
+    cat : astropy.table.Table
+        All sources, with an optional boolean ``satstar`` column.
+    method : str
+        Fit method for the unsaturated stars (see allfit.fit).
+    fitradius : float or None
+        Fit radius in pixels for the unsaturated stars.
+    recenter : bool
+        Fit the centroids.
+    verbose : int
+        Verbosity level.
+    satwing : float
+        Fit radius beyond the hole for saturated stars, in units of the FWHM.
+
+    Returns
+    -------
+    out : astropy.table.Table
+        Fit results, one row per row of ``cat`` and in the same order.
+    model : CCDData
+        Model of all stars (no sky).
+    sky : CCDData
+        Sky image from the fit of the unsaturated stars.
+    """
+    issat = (np.asarray(cat['satstar'], bool) if 'satstar' in cat.colnames
+             else np.zeros(len(cat), bool))
+    if not np.any(issat):
+        return allfit.fit(psf, image, cat, method=method, fitradius=fitradius,
+                          recenter=recenter, verbose=(verbose >= 2))
+    print = utils.getprintfunc()
+    satcat = cat[issat]
+    rhole = np.asarray(satcat['satrhole'], float)
+    satradius = rhole + satwing * psf.fwhm()
+    if verbose:
+        print('Fitting %d saturated stars to their wings' % len(satcat))
+    satout, satmodel = saturated.fit_saturated(psf, image, satcat, satradius,
+                                               recenter=recenter, verbose=(verbose >= 2))
+    others = cat[~issat]
+    work = image.copy()
+    work.data = np.asarray(image.data, dtype=float) - satmodel
+    out, model, sky = allfit.fit(psf, work, others, method=method, fitradius=fitradius,
+                                 recenter=recenter, verbose=(verbose >= 2))
+    # Refit the saturated stars with their neighbors subtracted.
+    work = image.copy()
+    work.data = np.asarray(image.data, dtype=float) - np.asarray(model.data, dtype=float)
+    seed = satcat.copy()
+    seed['x'], seed['y'] = satout['x'], satout['y']
+    satout, satmodel = saturated.fit_saturated(psf, work, seed, satradius,
+                                               recenter=recenter, verbose=(verbose >= 2))
+    model.data = np.asarray(model.data, dtype=float) + satmodel
+    # Put the rows back in catalog order.
+    for name in out.colnames:
+        if name not in satout.colnames:
+            satout[name] = np.zeros(len(satout), dtype=out[name].dtype)
+    combined = vstack((out, satout[out.colnames]))
+    order = np.concatenate((np.nonzero(~issat)[0], np.nonzero(issat)[0]))
+    combined = combined[np.argsort(order)]
+    return combined, model, sky
+
+
 def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrthresh=5,
         psfsubnei=False,psffitradius=None,fitradius=None,npsfpix=51,binned=False,
         lookup=False,lorder=0,psftrim=None,recenter=True,reject=False,apcorr=False,
         timestamp=False,verbose=False,*,psfrobust=False,native_deblend=False,detresid_noise=0.1,
         detfwhm=3.0,det_filtered_noise=False,psf_detection="psf",fitmethod="sequential",
-        lookup_korder=1,lookup_core=None):
+        lookup_korder=1,lookup_core=None,satstars=False,satkill=2.0,satwing=3.0,
+        satringsnr=20.0):
     """
     Run PSF photometry on an image.
 
@@ -158,6 +234,24 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         fitter, or 3 for cubic spline interpolation. The default is 1.
     lorder : int, optional
        The order of the spatial variations (0=constant, 1=linear).  Default is 0.
+    satstars : bool, optional
+       Handle stars whose cores are masked (saturated so early that no valid
+       core pixels remain). Each masked hole with a bright border becomes one
+       source at the hole's center, detections on its ring are dropped, and
+       the star is fit to its unmasked wings before the other stars (see
+       prometheus.saturated). Output rows have satstar=True and detection
+       flag bit 32. Default is False.
+    satkill : float, optional
+       Detections within rhole + satkill*FWHM of a saturated star are treated
+       as ring fragments and removed. Later detection iterations (iterdet>0),
+       which search the image with the saturated star subtracted, use
+       min(satkill, 1). Default is 2.
+    satwing : float, optional
+       A saturated star is fit to the pixels within rhole + satwing*FWHM of
+       its center. Default is 3.
+    satringsnr : float, optional
+       Minimum median S/N per pixel of the ring around a masked hole for it to
+       count as a saturated star. Default is 20.
     psftrim: float, optional
        Trim the PSF size to a radius where "psftrim" fraction of flux is removed.  Default is None.
     recenter : boolean, optional
@@ -229,12 +323,40 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         fitmethod = "qr"
     detection_kernel = None
 
-    def detect_and_measure(frame, threshold, kernel, iteration):
+    # Saturated stars (masked cores) are found once from the input mask.
+    satcat = None
+    if satstars:
+        satcat = saturated.find_saturated(image, ring_snr=satringsnr)
+        if verbose:
+            print('%d saturated stars with masked cores' % len(satcat))
+
+    def detect_and_measure(frame, threshold, kernel, iteration, fwhm_now=None):
         catalog = detection.detect(
             frame, method=detmethod, nsigma=threshold, fwhm=detfwhm,
             kernel=kernel, verbose=verbose, native_deblend=native_deblend,
             filtered_noise=det_filtered_noise,
         )
+        if satcat is not None and len(satcat) and len(catalog):
+            # Drop detections on the bright rings of saturated stars and,
+            # on the first iteration, add one source per saturated star.
+            if fwhm_now is None:
+                # Before the PSF exists, use the median detected width
+                # (falling back to the detection filter FWHM).
+                widths = (np.asarray(catalog['fwhm'], float) if 'fwhm' in catalog.colnames
+                          else np.array([]))
+                widths = widths[np.isfinite(widths) & (widths > 0)]
+                fwhm_now = float(np.median(widths)) if len(widths) else float(detfwhm or 3.0)
+            # Later iterations search the residual image, where the saturated
+            # star is already subtracted, so only the hole and its edge are
+            # suppressed and real neighbors further out can be found.
+            kill = satkill if iteration == 0 else min(satkill, 1.0)
+            catalog, nfrag = saturated.suppress_fragments(catalog, satcat, fwhm_now, kill=kill)
+            catalog['satstar'] = np.zeros(len(catalog), bool)
+            catalog['satrhole'] = np.zeros(len(catalog), float)
+            if iteration == 0:
+                catalog = vstack((catalog, saturated.as_detections(satcat, catalog, fwhm_now)))
+            if verbose:
+                print('Removed %d ring fragments around saturated stars' % nfrag)
         if len(catalog):
             catalog['ndetiter'] = iteration + 1
             if verbose:
@@ -244,7 +366,11 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         return catalog
 
     def select_detections(catalog):
-        catalog = catalog[(catalog['snr'] >= snrthresh) & np.isfinite(catalog['mag_auto'])]
+        keep = (catalog['snr'] >= snrthresh) & np.isfinite(catalog['mag_auto'])
+        if 'satstar' in catalog.colnames:
+            # Aperture photometry is unreliable over a masked core.
+            keep |= np.asarray(catalog['satstar'], bool)
+        catalog = catalog[keep]
         catalog['id'] = np.arange(len(catalog)) + 1
         if verbose:
             print('%d objects left after S/N=%5.1f cut' % (len(catalog), snrthresh))
@@ -266,7 +392,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
             residim._sky = None
         seed_pass = niter == 0 and psf_detection is not None
         threshold = max(ndetsigma, 3.0) if seed_pass else ndetsigma
-        objects = detect_and_measure(residim, threshold, detection_kernel, niter)
+        objects = detect_and_measure(residim, threshold, detection_kernel, niter,
+                                     fwhm_now=psf.fwhm() if niter > 0 else None)
         if len(objects) == 0:
             if niter == 0:
                 return None, None, None, None
@@ -274,6 +401,9 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
         objects = select_detections(objects)
         if len(objects) == 0:
             print('No objects passed S/N cut')
+            if niter > 0:
+                # Keep the results of the earlier iterations.
+                break
             return None, None, None, None
 
         # 3) Construct the PSF
@@ -284,11 +414,14 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
                 print('Step 3: Construct the PSF')
             # 3a) Estimate FWHM
             #------------------
-            fwhm = utils.estimatefwhm(objects,verbose=verbose)
+            unsaturated = objects
+            if 'satstar' in objects.colnames:
+                unsaturated = objects[~np.asarray(objects['satstar'], bool)]
+            fwhm = utils.estimatefwhm(unsaturated,verbose=verbose)
     
             # 3b) Pick PSF stars
             #------------------
-            psfobj = utils.pickpsfstars(objects,fwhm,verbose=verbose)
+            psfobj = utils.pickpsfstars(unsaturated,fwhm,verbose=verbose)
 
             
             # 3c) Construct the PSF iteratively
@@ -347,7 +480,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
             detection_kernel = _psf_detection_kernel(psf, image.shape, psf_detection)
             if verbose:
                 print('Detecting again with the measured PSF')
-            objects = detect_and_measure(residim, ndetsigma, detection_kernel, niter)
+            objects = detect_and_measure(residim, ndetsigma, detection_kernel, niter,
+                                         fwhm_now=psf.fwhm())
             if len(objects) == 0:
                 return None, None, None, None
             objects = select_detections(objects)
@@ -372,8 +506,8 @@ def run(image,psfname='gaussian',detmethod='native',iterdet=0,ndetsigma=1.5,snrt
                 
         if verbose:
             print('Step 4: Get PSF photometry for all '+str(len(allobjects))+' objects')
-        psfout,model,sky = allfit.fit(psf,image,allobjects,method=fitmethod,fitradius=fitradius,
-                                      recenter=recenter,verbose=(verbose>=2))
+        psfout,model,sky = _fit_all(psf,image,allobjects,fitmethod,fitradius,recenter,
+                                    verbose,satwing)
         
         # Construct residual image
         if iterdet>0:
