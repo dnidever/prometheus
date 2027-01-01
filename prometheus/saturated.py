@@ -342,3 +342,213 @@ def fit_saturated(psf, image, cat, fitradius, recenter=True, verbose=False):
         model[starmodel.bbox.slices] += np.asarray(starmodel.data)
         results.append(out)
     return vstack(results), model
+
+
+# ---------------------------------------------------------------------------
+# Forced (multi-exposure) photometry
+# ---------------------------------------------------------------------------
+
+def exposure_holes(info, ring_snr=20.0):
+    """Find the saturated stars of one forced-photometry exposure.
+
+    Parameters
+    ----------
+    info : dict
+        One entry of :func:`prometheus.forced.getimageinfo`, with ``file``
+        (the image FITS file), ``wcs`` and ``psf``.
+    ring_snr : float, optional
+        Minimum median S/N of the ring around a masked hole (see
+        :func:`find_saturated`). Default is 20.
+
+    Returns
+    -------
+    holes : astropy.table.Table
+        The :func:`find_saturated` columns plus ``ra`` and ``dec`` (deg) of
+        each hole centroid, ``rhole_arcsec`` (hole radius in arcsec) and
+        ``fwhm_arcsec`` (the exposure's PSF FWHM in arcsec).
+    """
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    from .ccddata import CCDData
+
+    image = CCDData.read(info['file'])
+    holes = find_saturated(image, ring_snr=ring_snr)
+    scale = float(np.mean(proj_plane_pixel_scales(info['wcs'].celestial))) * 3600  # arcsec/px
+    if len(holes):
+        ra, dec = info['wcs'].all_pix2world(np.asarray(holes['x']), np.asarray(holes['y']), 0)
+    else:
+        ra = dec = np.zeros(0)
+    holes['ra'] = np.asarray(ra, dtype=float)
+    holes['dec'] = np.asarray(dec, dtype=float)
+    holes['rhole_arcsec'] = np.asarray(holes['rhole'], dtype=float) * scale
+    holes['fwhm_arcsec'] = np.full(len(holes), float(info['psf'].fwhm()) * scale)
+    return holes
+
+
+def merge_holes(holelists, match_arcsec=0.5):
+    """Combine the saturated stars found in several exposures into one list.
+
+    Parameters
+    ----------
+    holelists : list of astropy.table.Table
+        Output of :func:`exposure_holes` for each exposure.
+    match_arcsec : float, optional
+        Holes closer than this (plus the larger of the two hole radii) are
+        the same star. Default is 0.5 arcsec.
+
+    Returns
+    -------
+    stars : astropy.table.Table
+        One row per saturated star with ``ra``, ``dec`` (deg; mean of its
+        holes), ``rhole_arcsec`` and ``fwhm_arcsec`` (largest over the
+        exposures) and ``nexp`` (number of exposures where it is saturated).
+    """
+    names = ('ra', 'dec', 'rhole_arcsec', 'fwhm_arcsec', 'nexp')
+    stars = {name: [] for name in names}
+    for holes in holelists:
+        for h in holes:
+            found = -1
+            if stars['ra']:
+                ra0, dec0 = np.asarray(stars['ra']), np.asarray(stars['dec'])
+                sep = np.hypot((ra0 - h['ra']) * np.cos(np.radians(h['dec'])), dec0 - h['dec']) * 3600
+                limit = match_arcsec + np.maximum(np.asarray(stars['rhole_arcsec']), h['rhole_arcsec'])
+                best = int(np.argmin(sep))
+                if sep[best] < limit[best]:
+                    found = best
+            if found < 0:
+                for name, value in zip(names, (h['ra'], h['dec'], h['rhole_arcsec'],
+                                               h['fwhm_arcsec'], 1)):
+                    stars[name].append(float(value) if name != 'nexp' else value)
+            else:
+                n = stars['nexp'][found]
+                # Running mean position; largest hole and PSF width.
+                stars['ra'][found] += (h['ra'] - stars['ra'][found]) / (n + 1)
+                stars['dec'][found] += (h['dec'] - stars['dec'][found]) / (n + 1)
+                stars['rhole_arcsec'][found] = max(stars['rhole_arcsec'][found], h['rhole_arcsec'])
+                stars['fwhm_arcsec'][found] = max(stars['fwhm_arcsec'][found], h['fwhm_arcsec'])
+                stars['nexp'][found] = n + 1
+    return Table(stars, names=names, dtype=(float, float, float, float, int))
+
+
+def clean_master(master, stars, kill=2.0, core=0.5):
+    """Replace ring fragments around saturated stars with one master source.
+
+    Every master source within ``rhole + core * fwhm`` of a saturated star
+    is removed, and one source is added at the saturated star's position.
+    Sources that came only from joint detection (recognized by a finite
+    ``joint_snr``) are also removed out to ``rhole + kill * fwhm``, since
+    the joint significance map has the same ring fragments as single
+    images. Catalog seeds in that zone are kept: they come from
+    single-image runs, which already suppress fragments.
+
+    Parameters
+    ----------
+    master : astropy.table.Table
+        Master source list with ``ra`` and ``dec`` (deg).
+    stars : astropy.table.Table
+        Output of :func:`merge_holes`.
+    kill : float, optional
+        Outer radius for removing joint-only detections, in FWHM beyond the
+        hole. Default is 2.
+    core : float, optional
+        Radius for removing any source, in FWHM beyond the hole. Default
+        is 0.5.
+
+    Returns
+    -------
+    master : astropy.table.Table
+        Cleaned copy with a boolean ``satstar`` column (True for the added
+        saturated stars).
+    nremoved : int
+        Number of master sources removed.
+    """
+    master = master.copy()
+    master['satstar'] = np.zeros(len(master), dtype=bool)
+    if not len(stars) or not len(master):
+        return master, 0
+    ra, dec = np.asarray(master['ra'], float), np.asarray(master['dec'], float)
+    joint = (np.isfinite(np.asarray(master['joint_snr'], float))
+             if 'joint_snr' in master.colnames else np.zeros(len(master), bool))
+    drop = np.zeros(len(master), dtype=bool)
+    best_amp = np.zeros(len(stars))
+    for k, s in enumerate(stars):
+        sep = np.hypot((ra - s['ra']) * np.cos(np.radians(s['dec'])), dec - s['dec']) * 3600
+        inner = sep < s['rhole_arcsec'] + core * s['fwhm_arcsec']
+        outer = joint & (sep < s['rhole_arcsec'] + kill * s['fwhm_arcsec'])
+        if 'amp' in master.colnames and np.any(inner):
+            best_amp[k] = np.nanmax(np.asarray(master['amp'], float)[inner])
+        drop |= inner | outer
+    nremoved = int(drop.sum())
+    master = master[~drop]
+    # One source per saturated star; other columns take neutral values.
+    from astropy.table import vstack
+    add = Table()
+    for name in master.colnames:
+        col = master[name]
+        if name == 'ra':
+            add[name] = np.asarray(stars['ra'])
+        elif name == 'dec':
+            add[name] = np.asarray(stars['dec'])
+        elif name == 'satstar':
+            add[name] = np.ones(len(stars), dtype=bool)
+        elif name == 'amp':
+            add[name] = best_amp
+        elif col.dtype.kind == 'f':
+            add[name] = np.full(len(stars), np.nan if name not in ('flux',) else 0.0)
+        elif col.dtype.kind in 'iu':
+            add[name] = np.zeros(len(stars), dtype=col.dtype)
+        elif col.dtype.kind == 'b':
+            add[name] = np.zeros(len(stars), dtype=bool)
+        else:
+            add[name] = np.full(len(stars), '', dtype=col.dtype)
+        if getattr(col, 'unit', None) is not None:
+            add[name].unit = col.unit
+    add['satrhole_arcsec'] = np.asarray(stars['rhole_arcsec'])
+    master['satrhole_arcsec'] = np.full(len(master), np.nan)
+    master = vstack([master, add], join_type='exact')
+    if 'objid' in master.colnames:
+        master['objid'] = np.arange(1, len(master) + 1)
+    return master, nremoved
+
+
+def forced_radii(holes, x, y, satstar, base, fwhm, satwing=3.0, match=1.5):
+    """Per-source fitting radius in one exposure, larger for saturated stars.
+
+    Parameters
+    ----------
+    holes : astropy.table.Table or None
+        This exposure's :func:`exposure_holes` output (pixel ``x``, ``y``,
+        ``rhole``).
+    x, y : numpy.ndarray
+        Source pixel positions in this exposure.
+    satstar : numpy.ndarray of bool
+        Which sources are saturated stars in the master list.
+    base : float
+        Normal fitting radius in pixels.
+    fwhm : float
+        PSF FWHM in pixels.
+    satwing : float, optional
+        Wing radius beyond the hole, in FWHM. Default is 3.
+    match : float, optional
+        A saturated star uses a hole whose centroid is within
+        ``rhole + match`` pixels. Default is 1.5.
+
+    Returns
+    -------
+    radius : float or numpy.ndarray
+        ``base`` (a scalar) when no source needs a larger radius, else one
+        radius per source in pixels. A saturated star that is not saturated
+        in this exposure keeps ``base``.
+    """
+    if holes is None or not len(holes) or not np.any(satstar):
+        return base
+    radius = np.full(len(x), float(base))
+    hx, hy = np.asarray(holes['x'], float), np.asarray(holes['y'], float)
+    hr = np.asarray(holes['rhole'], float)
+    for i in np.flatnonzero(satstar):
+        d = np.hypot(hx - x[i], hy - y[i])
+        j = int(np.argmin(d))
+        if d[j] < hr[j] + match:
+            radius[i] = max(base, hr[j] + satwing * fwhm)
+    if np.all(radius == base):
+        return base
+    return radius

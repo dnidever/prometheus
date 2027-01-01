@@ -1104,10 +1104,28 @@ bool solve_star_step(std::array<std::array<double, N>, N> normal,
                      std::array<double, N> rhs, int count, std::array<double, N>& step) {
     // Cholesky factorization of the small weighted normal matrix. Fall back
     // to the Python SVD solve when the local Jacobian is poorly conditioned.
-    double scale = 0.0;
+    //
+    // The parameters have very different scales (an amplitude and pixel
+    // offsets whose derivatives grow with the amplitude), so the diagonal
+    // can span more than 1e10 for bright stars. Scale the system to unit
+    // diagonal first (Jacobi scaling): the conditioning test below then
+    // measures real degeneracy (correlated parameters), not units. Without
+    // it, the native forced fit took no centroid step at all for stars with
+    // amplitudes above about 1e5.
+    std::array<double, N> unit_scale{};
     for (int i = 0; i < count; ++i) {
-        scale = std::max(scale, normal[i][i]);
+        if (!(normal[i][i] > 0) || !std::isfinite(normal[i][i])) {
+            return false;
+        }
+        unit_scale[i] = 1.0 / std::sqrt(normal[i][i]);
     }
+    for (int i = 0; i < count; ++i) {
+        for (int j = 0; j <= i; ++j) {
+            normal[i][j] *= unit_scale[i] * unit_scale[j];
+        }
+        rhs[i] *= unit_scale[i];
+    }
+    const double scale = 1.0;
     for (int i = 0; i < count; ++i) {
         for (int j = 0; j <= i; ++j) {
             for (int k = 0; k < j; ++k) {
@@ -1135,6 +1153,10 @@ bool solve_star_step(std::array<std::array<double, N>, N> normal,
         if (!std::isfinite(step[i])) {
             return false;
         }
+    }
+    // Undo the scaling: the solution of the original system.
+    for (int i = 0; i < count; ++i) {
+        step[i] *= unit_scale[i];
     }
     return true;
 }
