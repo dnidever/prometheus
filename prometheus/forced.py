@@ -164,22 +164,38 @@ def makemastertab(images,dcr=1.0,mindet=2):
         if len(master) and len(cat):
             known = SkyCoord(master['ra'], master['dec'], unit='deg')
             source, detection, separation, _ = search_around_sky(known, observed, dcr*u.arcsec)
+            # Greedy one-to-one matching, closest pairs first (integer work
+            # only), then one vectorized running-mean update of the matched
+            # master entries. Scalar SkyCoord operations per pair made this
+            # the slowest step for catalogs of ~1e5 sources.
             used = np.zeros(len(master), dtype=bool)
+            pairs = []
             for j in np.argsort(separation):
                 m, k = source[j], detection[j]
                 if used[m] or matched[k]:
                     continue
                 used[m] = matched[k] = True
-                n = master['nmeas'][m] + 1
+                pairs.append(j)
+            if pairs:
+                pairs = np.asarray(pairs)
+                m, k = source[pairs], detection[pairs]
+                n = np.asarray(master['nmeas'][m]) + 1
                 east, north = known[m].spherical_offsets_to(observed[k])
                 center = known[m].spherical_offsets_by(east / n, north / n)
                 master['ra'][m], master['dec'][m] = center.ra.deg, center.dec.deg
                 for dest, src in (('amp', 'psfamp'), ('flux', 'psfflux')):
-                    master[dest][m] += (cat[src][k] - master[dest][m]) / n
+                    master[dest][m] += (np.asarray(cat[src][k]) - np.asarray(master[dest][m])) / n
                 master['nmeas'][m] = n
-        for k in np.flatnonzero(~matched):
-            master.add_row((observed.ra.deg[k], observed.dec.deg[k],
-                            cat['psfamp'][k], cat['psfflux'][k], 1))
+        new = np.flatnonzero(~matched)
+        if len(new):
+            # Unmatched detections become new master entries (one vstack
+            # instead of one add_row per source).
+            from astropy.table import vstack
+            add = Table({'ra': observed.ra.deg[new], 'dec': observed.dec.deg[new],
+                         'amp': np.asarray(cat['psfamp'], dtype=float)[new],
+                         'flux': np.asarray(cat['psfflux'], dtype=float)[new],
+                         'nmeas': np.ones(len(new), dtype=int)})
+            master = vstack([master, add]) if len(master) else add
     if mindet is not None:
         master = master[master['nmeas'] >= mindet]
     master['objid'] = np.arange(1, len(master) + 1)
