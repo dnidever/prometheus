@@ -207,11 +207,13 @@ def test_naive_residual_fit_is_biased_but_joint_fit_is_not():
 
 
 def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.0,
-                  amp=None, pm=None):
+                  amp=None, pm=None, extra=None):
     """FITS exposures whose star positions carry injected DCR (one band).
 
     amp and pm, if given, set every star's PSF amplitude and proper motion
-    (mas/yr, east and north) instead of random values.
+    (mas/yr, east and north) instead of random values. extra, if given, is
+    a function ``extra(j, years, amps)`` returning an (nstar, 2) array of
+    further shifts (east, north; mas) for exposure j.
     """
     from astropy.io import fits
     from astropy.wcs import WCS
@@ -247,6 +249,8 @@ def _image_survey(tmp_path, rng, nstar=36, nexp=12, k=50.0, translation_sigma=3.
         tan_z, zen = dcr.refraction_geometry(jd[j], truth.ra.deg, truth.dec.deg)
         shift = dcr.dcr_shift(color, tan_z, zen, k, c0=0.6) + trans[j]
         total = pm * years + shift
+        if extra is not None:
+            total = total + extra(j, years, amps)
         sky = truth.spherical_offsets_by(total[:, 0] * u.mas, total[:, 1] * u.mas)
         x, y = wcs.world_to_pixel(sky)
         psf = models.PSFGaussian([3.4, 3.5, 0.0], npix=25)
@@ -442,3 +446,75 @@ def test_fit_dcr_fits_and_fixes_per_ccd_colour_terms():
         assert err <= fit['k1_err'][held['bands'].index(b)] * 1.01
     with pytest.raises(ValueError):
         dcr.fit_dcr(objects, meas, color, bands=bands, fixed_ccd_terms=fixed)
+
+
+def test_visit_shifts_matches_dcr_shift_and_adds_terms():
+    """visit_shifts equals dcr_shift plus the CCD color terms and translations.
+
+    A source with no color gets only its exposure's translation, and a
+    per-band k1 with no entry for the band raises KeyError.
+    """
+    rng = np.random.default_rng(3)
+    nexp, nobj = 4, 5
+    jd = 2459800.5 + np.arange(nexp) * 30.3
+    objindex = np.repeat(np.arange(nobj), nexp)
+    imindex = np.tile(np.arange(nexp), nobj)
+    ra = np.full(objindex.size, LMC[0])
+    dec = np.full(objindex.size, LMC[1])
+    color = rng.uniform(-0.5, 1.7, nobj)
+    color[2] = np.nan
+    trans = rng.normal(0, 5, (nexp, 2))
+    terms = {('all', 'N4'): (3.0, -2.0)}
+    corr = dict(k1={'r': -9.0}, color=color, c0=0.6, translations=trans, ccd_terms=terms)
+    shift = dcr.visit_shifts(corr, objindex, imindex, jd[imindex], ra, dec, ['r'] * nexp,
+                             ['N4', 'S4', 'N4', 'S4'])
+    tan_z, zen = dcr.refraction_geometry(jd[imindex], ra, dec)
+    dc = np.nan_to_num(color[objindex] - 0.6)
+    expect = dcr.dcr_shift(dc, tan_z, zen, -9.0) + trans[imindex]
+    on_n4 = np.isin(imindex, [0, 2])
+    expect[on_n4] += np.array([3.0, -2.0]) * dc[on_n4, None]
+    assert np.allclose(shift, expect)
+    # No color: only the translation.
+    assert np.allclose(shift[objindex == 2], trans[imindex[objindex == 2]])
+    with pytest.raises(KeyError):
+        dcr.visit_shifts(dict(corr, k1={'g': 1.0}), objindex, imindex, jd[imindex], ra, dec,
+                         ['r'] * nexp, ['N4'] * nexp)
+
+
+def test_forced_dcr_option_removes_refraction_from_tracks(tmp_path):
+    """forced(dcr=...) removes injected DCR from the fitted motions.
+
+    Stars with injected DCR and no motion: without the correction the fitted
+    motions follow color; with the injected k1 passed to forced(dcr=...)
+    they are flat, while the measured (refracted) centroids still give back
+    k1 through fit_dcr.
+    """
+    from prometheus import forced
+    k = 50.0
+    rng = np.random.default_rng(23)
+    files, master, epoch, color = _image_survey(tmp_path, rng, nstar=36, nexp=14, k=k,
+                                                translation_sigma=0.0, pm=(0.0, 0.0))
+    opts = dict(mastertab=master, refepoch=epoch, verbose=False, maxiter=15)
+    plain, _ = forced.forced(files, **opts)
+    fixed, meas = forced.forced(files, dcr=dict(k1=k, color=color, c0=0.6), **opts)
+    assert {'dcr_east', 'dcr_north'}.issubset(meas.colnames)
+    assert np.all(np.isfinite(fixed['dcr_color']))
+    assert fixed.meta['dcr_k1'] == k
+
+    def color_slope(t):
+        """Slope of the fitted (pmRA, pmDec) against color, in mas/yr per mag."""
+        pm = np.column_stack((t['cenpmra'], t['cenpmdec']))
+        M = np.column_stack((np.ones(len(color)), color))
+        return np.linalg.lstsq(M, pm, rcond=None)[0][1]
+
+    def rms(t):
+        """Root-mean-square fitted proper motion, in mas/yr."""
+        return np.sqrt(np.mean(np.asarray(t['cenpmra'])**2 + np.asarray(t['cenpmdec'])**2))
+
+    before, after = color_slope(plain), color_slope(fixed)
+    # The random hour angles leave a color-dependent drift in the plain fit.
+    assert np.hypot(*before) > 5 * np.hypot(*after)
+    assert rms(fixed) < 0.5 * rms(plain)
+    # The measured (refracted) centroids still carry the DCR for fit_dcr.
+    fit = dcr.fit_dcr(fixed, meas, color, bands=['r'] * len(files), c0=0.6)
+    assert abs(fit['k1'][0] - k) < 4 * fit['k1_err'][0]

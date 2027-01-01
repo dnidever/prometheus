@@ -64,6 +64,143 @@ def dcr_shift(color, tan_z, zenith, k1, k2=0.0, c0=0.0):
     return size[..., None] * np.asarray(zenith)
 
 
+def _per_band(value, band, name):
+    """Look up a per-band DCR coefficient.
+
+    Parameters
+    ----------
+    value : float or dict
+        A single coefficient used for every band, or a dict keyed by band
+        name. A dict is searched for the full band name, then its first
+        token (``'r'`` for ``'r_DECam'``), then the key ``'all'``.
+    band : str
+        Band (filter) name of the exposure.
+    name : str
+        Name of the coefficient, used only in the error message.
+
+    Returns
+    -------
+    float
+        The coefficient for this band.
+
+    Raises
+    ------
+    KeyError
+        If ``value`` is a dict with no entry that matches ``band``.
+    """
+    if not isinstance(value, dict):
+        return float(value)
+    for key in (band, band.split('_')[0], 'all'):
+        if key in value:
+            return float(value[key])
+    raise KeyError(f'dcr {name} has no entry for band {band!r}')
+
+
+def visit_shifts(correction, objindex, imindex, jd, ra, dec, bands, ccds=None):
+    """Per-visit apparent shift of each source from DCR and related terms.
+
+    Parameters
+    ----------
+    correction : dict
+        The dict passed to ``forced(dcr=...)``, with keys:
+
+        ``'k1'`` : float or dict
+            Linear coefficient in mas per unit color per unit tan z, or a
+            dict of them keyed by band (see Notes).
+        ``'k2'`` : float or dict, optional
+            Quadratic coefficient in the same form (default 0).
+        ``'color'`` : array_like of float
+            Color of each master source, in the same order as the master
+            catalog. NaN where unknown: such sources get no color shift.
+        ``'c0'`` : float
+            Reference color, at which the shift is zero.
+        ``'ccd_terms'`` : dict, optional
+            Constant color slopes per CCD, ``{(band, ccd): (east, north)}``
+            in mas per unit color, as fitted by ``fit_dcr(ccds=...)``. Use
+            band ``'all'`` when they were fitted without bands.
+        ``'translations'`` : array_like, shape (nexp, 2), optional
+            Per-exposure shift (east, north) in mas, for example
+            ``fit_dcr()['translation']``.
+        ``'site'`` : optional
+            Observatory location passed to `refraction_geometry`
+            (default CTIO).
+        ``'hour_angle'`` : array_like, shape (nexp,), optional
+            Hour angle of each exposure in degrees, passed to
+            `refraction_geometry` instead of computing it from the time.
+    objindex : array_like of int, shape (n,)
+        Index of each visit's source in the master catalog.
+    imindex : array_like of int, shape (n,)
+        Index of each visit's exposure.
+    jd : array_like of float, shape (n,)
+        Julian date of each visit.
+    ra, dec : array_like of float, shape (n,)
+        Sky position of each visit's source in degrees.
+    bands : sequence of str, length nexp
+        Band (filter) name of each exposure.
+    ccds : sequence of str, length nexp, optional
+        CCD label of each exposure. Required when ``ccd_terms`` is given.
+
+    Returns
+    -------
+    numpy.ndarray, shape (n, 2)
+        Shift (east, north) in mas: the apparent position minus the true
+        one, with the same sign convention as `dcr_shift`.
+
+    Raises
+    ------
+    ValueError
+        If ``c0`` is missing, ``ccd_terms`` is given without a CCD label for
+        every exposure, or ``translations`` has the wrong shape.
+    KeyError
+        If a per-band coefficient dict has no entry for an exposure's band.
+
+    Notes
+    -----
+    A per-band dict is searched for the full band name, then its first
+    token, then ``'all'``. The CCD terms are looked up the same way, with
+    the band part of the key.
+    """
+    objindex = np.asarray(objindex, dtype=int)
+    imindex = np.asarray(imindex, dtype=int)
+    color = np.asarray(correction['color'], dtype=float)
+    if 'c0' not in correction:
+        raise ValueError('dcr needs a reference color c0')
+    c0 = float(correction['c0'])
+    nexp = len(bands)
+    k1 = np.array([_per_band(correction['k1'], str(b), 'k1') for b in bands])
+    k2 = np.array([_per_band(correction.get('k2', 0.0), str(b), 'k2') for b in bands])
+    hour_angle = correction.get('hour_angle')
+    if hour_angle is not None:
+        hour_angle = np.asarray(hour_angle, dtype=float)[imindex]
+    tan_z, zenith = refraction_geometry(jd, ra, dec, correction.get('site', CTIO), hour_angle)
+    # Color offset from the reference; unknown colors or zenith angles get no shift.
+    dc = color[objindex] - c0
+    known = np.isfinite(dc) & np.isfinite(tan_z)
+    dc = np.where(known, dc, 0.0)
+    shift = dcr_shift(dc, np.where(known, tan_z, 0.0), np.nan_to_num(zenith),
+                      k1[imindex], k2[imindex], c0=0.0)
+    terms = correction.get('ccd_terms')
+    if terms:
+        if ccds is None or len(ccds) < nexp:
+            raise ValueError('dcr ccd_terms need a CCD label for every exposure')
+        table = {(str(b), str(c)): np.asarray(v, dtype=float) for (b, c), v in terms.items()}
+        # One (east, north) color slope per exposure, from its band and CCD.
+        per_exp = np.zeros((nexp, 2))
+        for j, (b, c) in enumerate(zip(bands, ccds)):
+            for key in ((str(b), str(c)), (str(b).split('_')[0], str(c)), ('all', str(c))):
+                if key in table:
+                    per_exp[j] = table[key]
+                    break
+        shift = shift + per_exp[imindex] * dc[:, None]
+    translations = correction.get('translations')
+    if translations is not None:
+        translations = np.asarray(translations, dtype=float)
+        if translations.shape != (nexp, 2):
+            raise ValueError('dcr translations must have shape (number of exposures, 2)')
+        shift = shift + np.nan_to_num(translations)[imindex]
+    return shift
+
+
 def _covariances(meastab, floor_mas):
     cov = np.empty((len(meastab), 2, 2))
     cov[:, 0, 0] = meastab['cov_east_east']
