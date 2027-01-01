@@ -36,6 +36,14 @@ if __name__ == "__main__":
     parser.add_argument('--deblend', action='store_true', help='Split touching sources with the native detector.')
     parser.add_argument('--detresidnoise', type=float, default=0.1,
                         help='PSF-model error fraction added to residual-image noise for later detection iterations (0 = off).')
+    parser.add_argument('--satstars', action='store_true',
+                        help='Find stars with masked (saturated) cores and fit them to their wings.')
+    parser.add_argument('--satkill', type=float, default=2.0,
+                        help='Drop detections within rhole + satkill*FWHM of a saturated star. Default 2.')
+    parser.add_argument('--satwing', type=float, default=3.0,
+                        help='Fit saturated stars within rhole + satwing*FWHM. Default 3.')
+    parser.add_argument('--satringsnr', type=float, default=20.0,
+                        help='Minimum median S/N of the ring around a masked hole. Default 20.')
     parser.add_argument('--ndetsigma', type=float, nargs=1, default=1.5, help='Number of sigma above background for detection.')
     parser.add_argument('--snrthresh', type=float, nargs=1, default=5, help='Minimum S/N for sources')
     parser.add_argument('--psfsubnei', action='store_true', help='Subtract PSF neighbors.')
@@ -164,7 +172,9 @@ if __name__ == "__main__":
                                           apcorr=apcorr,verbose=verbose,fitmethod=args.fitmethod,
                                           lookup_korder=1 if args.lookup_interpolation == "bilinear" else 3,
                                           lookup_core=args.lookup_core,detmethod=args.detmethod,
-                                          native_deblend=args.deblend, detresid_noise=args.detresidnoise)
+                                          native_deblend=args.deblend, detresid_noise=args.detresidnoise,
+                                          satstars=args.satstars, satkill=args.satkill,
+                                          satwing=args.satwing, satringsnr=args.satringsnr)
                 
             # Save the output
             if inpoutfile!='':

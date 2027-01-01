@@ -11,7 +11,7 @@ from astropy.time import Time
 from astropy.table import Table
 from scipy import optimize
 import astropy.units as u
-from . import models, groupfit_cpp, leastsquares as lsq, utils
+from . import models, groupfit_cpp, leastsquares as lsq, utils, saturated
 from .ccddata import CCDData
 from ._forced_wcs import build_projection
 
@@ -164,22 +164,38 @@ def makemastertab(images,dcr=1.0,mindet=2):
         if len(master) and len(cat):
             known = SkyCoord(master['ra'], master['dec'], unit='deg')
             source, detection, separation, _ = search_around_sky(known, observed, dcr*u.arcsec)
+            # Greedy one-to-one matching, closest pairs first (integer work
+            # only), then one vectorized running-mean update of the matched
+            # master entries. Scalar SkyCoord operations per pair made this
+            # the slowest step for catalogs of ~1e5 sources.
             used = np.zeros(len(master), dtype=bool)
+            pairs = []
             for j in np.argsort(separation):
                 m, k = source[j], detection[j]
                 if used[m] or matched[k]:
                     continue
                 used[m] = matched[k] = True
-                n = master['nmeas'][m] + 1
+                pairs.append(j)
+            if pairs:
+                pairs = np.asarray(pairs)
+                m, k = source[pairs], detection[pairs]
+                n = np.asarray(master['nmeas'][m]) + 1
                 east, north = known[m].spherical_offsets_to(observed[k])
                 center = known[m].spherical_offsets_by(east / n, north / n)
                 master['ra'][m], master['dec'][m] = center.ra.deg, center.dec.deg
                 for dest, src in (('amp', 'psfamp'), ('flux', 'psfflux')):
-                    master[dest][m] += (cat[src][k] - master[dest][m]) / n
+                    master[dest][m] += (np.asarray(cat[src][k]) - np.asarray(master[dest][m])) / n
                 master['nmeas'][m] = n
-        for k in np.flatnonzero(~matched):
-            master.add_row((observed.ra.deg[k], observed.dec.deg[k],
-                            cat['psfamp'][k], cat['psfflux'][k], 1))
+        new = np.flatnonzero(~matched)
+        if len(new):
+            # Unmatched detections become new master entries (one vstack
+            # instead of one add_row per source).
+            from astropy.table import vstack
+            add = Table({'ra': observed.ra.deg[new], 'dec': observed.dec.deg[new],
+                         'amp': np.asarray(cat['psfamp'], dtype=float)[new],
+                         'flux': np.asarray(cat['psfflux'], dtype=float)[new],
+                         'nmeas': np.ones(len(new), dtype=int)})
+            master = vstack([master, add]) if len(master) else add
     if mindet is not None:
         master = master[master['nmeas'] >= mindet]
     master['objid'] = np.arange(1, len(master) + 1)
@@ -549,6 +565,9 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
 
     stars = np.flatnonzero(~np.asarray(meastab['converged'], dtype=bool))
     out = meastab.copy()
+    # A scalar radius or one radius per row (saturated stars fit their wings
+    # with a larger radius). Rows are fit in groups of equal radius.
+    radius = np.broadcast_to(np.asarray(fitradius, dtype=float), (len(meastab),))
     # The kernel gives up on the whole exposure if any listed star is off the
     # image (when not relocating), has an invalid amplitude, or has too small
     # a fitting box. Such stars are common at crop edges with a multi-image
@@ -560,11 +579,12 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
         sy = np.asarray(meastab['y'], dtype=float)[stars]
         samp = np.asarray(meastab['amp'], dtype=float)[stars]
         inside = (sx >= 0) & (sx < nx) & (sy >= 0) & (sy < ny)
+        sr = radius[stars]
         with np.errstate(invalid='ignore'):
-            fx0 = np.maximum(np.floor(sx - fitradius), 0)
-            fx1 = np.minimum(np.ceil(sx + fitradius + 1), nx)
-            fy0 = np.maximum(np.floor(sy - fitradius), 0)
-            fy1 = np.minimum(np.ceil(sy + fitradius + 1), ny)
+            fx0 = np.maximum(np.floor(sx - sr), 0)
+            fx1 = np.minimum(np.ceil(sx + sr + 1), nx)
+            fy0 = np.maximum(np.floor(sy - sr), 0)
+            fy1 = np.minimum(np.ceil(sy + sr + 1), ny)
         npix = (fx1 - fx0) * (fy1 - fy0)
         boxok = npix > (4 if recenter else 1)
         if recenter:
@@ -604,14 +624,41 @@ def _solve_native(psf, resid, meastab, fitradius, recenter, old_positions=None,
     if recenter and raw_steps and references is not None:
         extra = dict(reference_x=np.ascontiguousarray(references[:, 0], dtype=float),
                      reference_y=np.ascontiguousarray(references[:, 1], dtype=float))
-    fitted = kernel(
-        data, weights, meastab['x'], meastab['y'], meastab['amp'], stars,
-        fitradius, psf_type, psf.params, psf.radius, osamp,
-        *lookup_args, **extra
-    )
-    if fitted is None:
-        return None
-    updated, results = fitted
+    groups = np.unique(radius[stars])
+    if len(groups) == 1:
+        fitted = kernel(
+            data, weights, meastab['x'], meastab['y'], meastab['amp'], stars,
+            float(groups[0]), psf_type, psf.params, psf.radius, osamp,
+            *lookup_args, **extra
+        )
+        if fitted is None:
+            return None
+        updated, results = fitted
+    else:
+        # One kernel call per radius. The first call relocates every model
+        # from its old to its new position; later calls get "old" positions
+        # equal to the new ones, so nothing is moved twice. Each call starts
+        # from the previous call's residual.
+        updated = data
+        results = None
+        call_args = lookup_args
+        for k, value in enumerate(groups):
+            members = stars[radius[stars] == value]
+            fitted = kernel(
+                updated, weights, meastab['x'], meastab['y'], meastab['amp'], members,
+                float(value), psf_type, psf.params, psf.radius, osamp,
+                *call_args, **extra
+            )
+            if fitted is None:
+                return None
+            updated, part = fitted
+            if results is None:
+                results = np.full((len(stars), part.shape[1]), np.nan)
+            results[np.searchsorted(stars, members)] = part
+            if k == 0 and old_positions is not None:
+                same = np.column_stack((np.asarray(meastab['x'], dtype=float),
+                                        np.asarray(meastab['y'], dtype=float)))
+                call_args = (*lookup_args[:4], np.ascontiguousarray(same), *lookup_args[5:])
     for index, name in enumerate(('amp', 'amp_error', 'chisq', 'npix')):
         out[name][stars] = results[:, index]
     out['dx'][stars] = results[:, 4] if recenter else 0.0
@@ -640,8 +687,10 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
        Residual image with initial estimate of star models subtracted.
     meastab : table
        Table of stars to fit.
-    fitradius : float, optional
-       The fitting radius in pixels.  The default is 0.5*psf.fwhm().
+    fitradius : float or numpy.ndarray, optional
+       The fitting radius in pixels, either one value or one per row of
+       ``meastab`` (saturated stars use a larger radius). The default is
+       0.5*psf.fwhm().
     recenter : boolean, optional
        Allow the centroids to be fit.  Default is True.
     verbose : bool, optional
@@ -662,7 +711,8 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
     if fitradius is None:
         fitradius = 0.5*psf.fwhm()
     
-    if np.isfinite(fitradius) and fitradius >= 0:
+    radius = np.broadcast_to(np.asarray(fitradius, dtype=float), (len(meastab),))
+    if np.all(np.isfinite(radius) & (radius >= 0)):
         native = _solve_native(psf, resid, meastab, fitradius, recenter)
         if native is not None:
             return native
@@ -685,7 +735,7 @@ def solve(psf,resid,meastab,fitradius=None,recenter=True,verbose=False):
 
             # Solve single flux
             covariance = recenter and set(_PIXEL_COVARIANCE).issubset(out.colnames)
-            result = solveone(psf, resid, star, fitradius=fitradius, recenter=recenter,
+            result = solveone(psf, resid, star, fitradius=float(radius[i]), recenter=recenter,
                               centroid_covariance=covariance)
             newamp, newamp_error, dx, dy, chisq, npix = result[:6]
             if covariance:
@@ -1291,7 +1341,7 @@ class _ExposureStore:
 
 def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                   projection_mode, projection_tolerance, weighting, selected=None,
-                  raw_steps=False, reference=None, fitradius_fwhm=0.5):
+                  raw_steps=False, reference=None, fitradius_fwhm=0.5, satwing=3.0):
     """Update one residual image and record independent centroid corrections.
 
     Parameters
@@ -1330,6 +1380,10 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         and at the reference position for the step acceptance test.
     fitradius_fwhm : float, optional
         Fitting radius in units of the PSF FWHM (default 0.5).
+    satwing : float, optional
+        For saturated stars (``objects['satstar']`` True, with a masked hole
+        in this exposure's ``info['satholes']``): fit radius beyond the hole,
+        in units of the PSF FWHM (default 3).
     """
     if not len(measurements):
         return
@@ -1355,6 +1409,11 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
         if 'fitradius' not in info:
             info['fitradius'] = fitradius_fwhm * psf.fwhm()
         fitradius = info['fitradius']
+        if info.get('satholes') is not None and 'satstar' in objects.colnames:
+            # Saturated stars have no usable core pixels; fit their wings.
+            fitradius = saturated.forced_radii(
+                info['satholes'], x, y, np.asarray(objects['satstar'], dtype=bool),
+                fitradius, info.setdefault('fwhm', psf.fwhm()), satwing=satwing)
         references = None
         if raw_steps and recenter and reference is not None:
             *_, ref_x, ref_y = compute_image_coordinates(
@@ -1381,7 +1440,9 @@ def _fit_exposure(info, store, index, objects, measurements, refepoch, recenter,
                 result[name][~inside] = 0
             if np.any(inside):
                 active, residual = solve(psf, residual, proposed[inside],
-                                         fitradius=fitradius, recenter=recenter)
+                                         fitradius=(fitradius if np.isscalar(fitradius)
+                                                    else fitradius[inside]),
+                                         recenter=recenter)
                 result[inside] = active
         measurements['ra'][:], measurements['dec'][:] = ra, dec
         measurements['x'][:], measurements['y'][:] = x, y
@@ -1740,7 +1801,8 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
            freeze_converged=True, astrometric_floor_mas=0.0, astrometry_clip=None,
            relative_tolerance=None, step_control='visit', step_limit_mas=None,
            position_prior_mas=None, min_astrometric_snr=None, dcr=None,
-           fitradius_fwhm=0.5, magterm=None):
+           fitradius_fwhm=0.5, magterm=None, satstars=False, satkill=2.0, satwing=3.0,
+           satringsnr=20.0):
     """Fit shared sky positions and independent fluxes across FITS exposures.
 
     With fitpm=True, fit linear tangential proper motion for sources measured
@@ -1838,6 +1900,16 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
     Set projection_mode to 'affine' or 'polynomial' to test native WCS
     approximations during sweeps. The output uses the full WCS.
 
+    satstars=True handles stars whose cores are masked (saturated in the
+    first read): each exposure's mask is searched for holes with a bright
+    ring (satringsnr is the minimum ring S/N), the holes are merged across
+    exposures, the master list gets one source per saturated star (ring
+    fragments within the hole plus half a FWHM are removed, and joint-only
+    detections out to satkill FWHM beyond the hole), and in each exposure
+    where such a star is saturated it is fit to its unmasked wings with a
+    radius satwing FWHM beyond the hole. The master list gains ``satstar``
+    and ``satrhole_arcsec`` columns.
+
     Returns the source catalog and the per-exposure measurement table.
     """
     if maxiter < 1 or minfitpm < 2 or not np.isfinite(mindeltat) or mindeltat < 0:
@@ -1888,6 +1960,20 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
             mastertab = makemastertab(iminfo, **options)
     elif isinstance(mastertab, (str, os.PathLike)):
         mastertab = Table.read(mastertab)
+    if satstars:
+        # Saturated stars: find masked holes in every exposure, then replace
+        # the ring fragments in the master list with one source per star.
+        holelists = []
+        for info in iminfo:
+            info['satholes'] = saturated.exposure_holes(info, ring_snr=satringsnr)
+            holelists.append(info['satholes'])
+            if verbose:
+                print('{:s}: {:d} saturated stars'.format(info['file'], len(info['satholes'])))
+        satlist = saturated.merge_holes(holelists)
+        mastertab, nremoved = saturated.clean_master(mastertab, satlist, kill=satkill)
+        if verbose:
+            print('{:d} saturated stars; {:d} ring fragments removed from the master list'
+                  .format(len(satlist), nremoved))
     if len(mastertab) == 0:
         raise ValueError('No sources in the master catalog')
     mastertab = mastertab.copy()
@@ -1948,7 +2034,7 @@ def forced(files, mastertab=None, fitpm=True, refepoch=None, maxiter=50,
                               selected=selected, raw_steps=source_steps,
                               reference=None if reference is None
                               else reference[fitted['objindex']],
-                              fitradius_fwhm=fitradius_fwhm)
+                              fitradius_fwhm=fitradius_fwhm, satwing=satwing)
                 if selected is not None:
                     rows[selected] = fitted
             if final:
